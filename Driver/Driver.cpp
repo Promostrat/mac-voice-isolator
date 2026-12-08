@@ -19,6 +19,9 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <string>
 #include <vector>
 
 namespace {
@@ -31,6 +34,15 @@ constexpr const char* kDeviceName = "Voice Isolator Microphone";
 constexpr const char* kDeviceUID = "VoiceIsolatorDevice_UID";
 constexpr const char* kModelUID = "VoiceIsolatorModel_UID";
 constexpr const char* kManufacturer = "Prompt Digital";
+
+// Bundle ID of the Mac Voice Isolator app. Its own I/O (playing the cleaned
+// voice into the device) does not count as someone using the microphone.
+constexpr const char* kAppBundleID = "agency.prompt-digital.VoiceIsolator";
+
+// Custom property: number of other apps currently doing I/O on the device
+// (a CFNumber). The app listens to it and only opens the real microphone
+// while it is above zero, so macOS shows the mic as in use only during calls.
+constexpr AudioObjectPropertySelector kActiveUsersSelector = 'viUs';
 
 AudioStreamBasicDescription FloatFormat()
 {
@@ -112,6 +124,75 @@ private:
     std::vector<SInt64> stamps_;
 };
 
+// Device that counts the apps (other than ours) that are running I/O on it.
+class VoiceIsolatorDevice : public aspl::Device
+{
+public:
+    VoiceIsolatorDevice(std::shared_ptr<const aspl::Context> context,
+        const aspl::DeviceParameters& params)
+        : aspl::Device(context, params)
+    {
+        RegisterCustomProperty(kActiveUsersSelector, [this]() -> CFPropertyListRef {
+            int count = ActiveUsers();
+            return static_cast<CFPropertyListRef>(
+                CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &count));
+        });
+    }
+
+    OSStatus StartIO(AudioObjectID objectID, UInt32 clientID) override
+    {
+        OSStatus status = aspl::Device::StartIO(objectID, clientID);
+        if (status == kAudioHardwareNoError) {
+            Track(clientID, true);
+        }
+        return status;
+    }
+
+    OSStatus StopIO(AudioObjectID objectID, UInt32 clientID) override
+    {
+        OSStatus status = aspl::Device::StopIO(objectID, clientID);
+        Track(clientID, false);
+        return status;
+    }
+
+    OSStatus RemoveClient(AudioObjectID objectID,
+        const AudioServerPlugInClientInfo* rawClientInfo) override
+    {
+        if (rawClientInfo) {
+            Track(rawClientInfo->mClientID, false);
+        }
+        return aspl::Device::RemoveClient(objectID, rawClientInfo);
+    }
+
+private:
+    int ActiveUsers() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<int>(users_.size());
+    }
+
+    void Track(UInt32 clientID, bool running)
+    {
+        if (running) {
+            auto client = GetClientByID(clientID);
+            if (client && client->GetBundleID() == kAppBundleID) {
+                return;
+            }
+        }
+        bool changed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            changed = running ? users_.insert(clientID).second : users_.erase(clientID) > 0;
+        }
+        if (changed) {
+            NotifyPropertyChanged(kActiveUsersSelector);
+        }
+    }
+
+    mutable std::mutex mutex_;
+    std::set<UInt32> users_;
+};
+
 std::shared_ptr<aspl::Driver> CreateDriver()
 {
     auto context = std::make_shared<aspl::Context>();
@@ -127,7 +208,7 @@ std::shared_ptr<aspl::Driver> CreateDriver()
     deviceParams.CanBeDefault = true;
     deviceParams.CanBeDefaultForSystemSounds = false;
 
-    auto device = std::make_shared<aspl::Device>(context, deviceParams);
+    auto device = std::make_shared<VoiceIsolatorDevice>(context, deviceParams);
 
     aspl::StreamParameters outParams;
     outParams.Direction = aspl::Direction::Output;

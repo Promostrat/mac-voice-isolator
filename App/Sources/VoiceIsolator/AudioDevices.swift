@@ -145,3 +145,50 @@ final class AudioDeviceWatcher {
         }
     }
 }
+
+// MARK: - Who is using the virtual mic
+
+/// Custom property published by the driver: how many apps (other than this
+/// one) are running I/O on the virtual mic right now.
+private var activeUsersAddress = AudioObjectPropertyAddress(
+    mSelector: AudioObjectPropertySelector(0x7669_5573), // 'viUs'
+    mScope: kAudioObjectPropertyScopeGlobal,
+    mElement: kAudioObjectPropertyElementMain)
+
+extension AudioDevices {
+    /// Number of call apps listening to the virtual mic, or nil when the
+    /// installed driver is too old to report it.
+    static func virtualMicUsers(_ device: AudioDeviceID) -> Int? {
+        var address = activeUsersAddress
+        guard AudioObjectHasProperty(device, &address) else { return nil }
+        var value: Unmanaged<CFPropertyList>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFPropertyList>?>.size)
+        let err = withUnsafeMutablePointer(to: &value) { ptr in
+            AudioObjectGetPropertyData(device, &address, 0, nil, &size, ptr)
+        }
+        guard err == noErr, let value else { return nil }
+        let number = value.takeRetainedValue() as? NSNumber
+        return number?.intValue ?? 0
+    }
+}
+
+/// Calls `onChange` on the main queue when the number of apps listening to the
+/// virtual mic changes.
+final class VirtualMicUsageWatcher {
+    private let device: AudioDeviceID
+    private var address = activeUsersAddress
+    private var block: AudioObjectPropertyListenerBlock?
+
+    init(device: AudioDeviceID, onChange: @escaping () -> Void) {
+        self.device = device
+        let block: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
+        self.block = block
+        AudioObjectAddPropertyListenerBlock(device, &address, DispatchQueue.main, block)
+    }
+
+    deinit {
+        if let block {
+            AudioObjectRemovePropertyListenerBlock(device, &address, DispatchQueue.main, block)
+        }
+    }
+}

@@ -21,6 +21,7 @@ struct VoiceIsolatorApp: App {
 @MainActor
 enum EnrollmentWindow {
     private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
 
     static func show(controller: AppController) {
         if window == nil {
@@ -31,7 +32,13 @@ enum EnrollmentWindow {
             w.isReleasedWhenClosed = false
             w.center()
             window = w
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { _ in
+                Task { @MainActor in controller.enrollmentWindowClosed() }
+            }
         }
+        controller.enrollmentWindowOpened()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
@@ -139,6 +146,13 @@ struct MenuView: View {
             Label(error, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange).font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
+        } else if c.isIdle {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Ready. Mic is off.", systemImage: "moon.zzz.fill")
+                    .foregroundStyle(.secondary).font(.callout)
+                Text("Turns on when a call app uses Voice Isolator Microphone.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         } else {
             Label("Listening to \(c.activeInputName)", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green).font(.callout)
