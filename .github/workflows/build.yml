@@ -1,0 +1,45 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15   # Apple Silicon runner
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache dependencies and models
+        uses: actions/cache@v4
+        with:
+          path: |
+            Vendor
+            App/Vendor
+            .downloads
+          key: deps-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Tools
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Ring buffer test
+        run: |
+          cc -std=c11 -O2 -Wall -I App/Sources/CAudioIO/include \
+            Tests/ring_test.c App/Sources/CAudioIO/CAudioIO.c \
+            -framework AudioToolbox -o /tmp/ring_test
+          /tmp/ring_test
+
+      - name: Build driver and app
+        run: scripts/build.sh
+
+      - name: Check bundles
+        run: |
+          codesign --verify --verbose "build/Mac Voice Isolator.app"
+          codesign --verify --verbose build/driver/VoiceIsolator.driver
+          file "build/Mac Voice Isolator.app/Contents/MacOS/VoiceIsolator"
+          file build/driver/VoiceIsolator.driver/Contents/MacOS/VoiceIsolator

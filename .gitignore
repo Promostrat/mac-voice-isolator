@@ -1,0 +1,10 @@
+.DS_Store
+build/
+.build/
+.downloads/
+.swiftpm/
+Vendor/
+App/Vendor/
+App/.build/
+App/.swiftpm/
+/tmp/

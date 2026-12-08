@@ -1,0 +1,147 @@
+import CoreAudio
+import Foundation
+
+/// UID of the virtual microphone published by the Voice Isolator driver.
+let virtualDeviceUID = "VoiceIsolatorDevice_UID"
+
+struct AudioDevice: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let inputChannels: Int
+    let outputChannels: Int
+
+    var isVirtualMic: Bool { uid == virtualDeviceUID }
+}
+
+enum AudioDevices {
+    static func all() -> [AudioDevice] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr
+        else { return [] }
+
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr
+        else { return [] }
+
+        return ids.compactMap { id in
+            guard let uid = stringProperty(id, kAudioDevicePropertyDeviceUID) else { return nil }
+            let name = stringProperty(id, kAudioObjectPropertyName) ?? uid
+            return AudioDevice(
+                id: id, uid: uid, name: name,
+                inputChannels: channelCount(id, scope: kAudioObjectPropertyScopeInput),
+                outputChannels: channelCount(id, scope: kAudioObjectPropertyScopeOutput))
+        }
+    }
+
+    /// Real microphones the app can listen to (never its own virtual device).
+    static func inputs() -> [AudioDevice] {
+        all().filter { $0.inputChannels > 0 && !$0.isVirtualMic }
+    }
+
+    static func virtualMic() -> AudioDevice? {
+        all().first { $0.isVirtualMic }
+    }
+
+    static func defaultInputID() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let err = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id)
+        return err == noErr && id != 0 ? id : nil
+    }
+
+    /// The mic to capture from. `uid` empty means "follow the system default".
+    /// When the system default is our own virtual mic, falls back to another
+    /// input so the app never records its own output.
+    static func resolveInput(uid: String) -> AudioDevice? {
+        let inputs = inputs()
+        if !uid.isEmpty, let match = inputs.first(where: { $0.uid == uid }) {
+            return match
+        }
+        if let def = defaultInputID(), let match = inputs.first(where: { $0.id == def }) {
+            return match
+        }
+        // Prefer the built-in microphone, then anything else.
+        return inputs.first(where: { $0.name.localizedCaseInsensitiveContains("MacBook") })
+            ?? inputs.first
+    }
+
+    private static func stringProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let err = withUnsafeMutablePointer(to: &value) { ptr in
+            AudioObjectGetPropertyData(id, &address, 0, nil, &size, ptr)
+        }
+        guard err == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    private static func channelCount(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else {
+            return 0
+        }
+        let raw = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+}
+
+/// Calls `onChange` on the main queue when devices are added or removed or the
+/// default input changes.
+final class AudioDeviceWatcher {
+    private let onChange: () -> Void
+    private var addresses: [AudioObjectPropertyAddress] = [
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain),
+        AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain),
+    ]
+    private var block: AudioObjectPropertyListenerBlock?
+
+    init(onChange: @escaping () -> Void) {
+        self.onChange = onChange
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.onChange()
+        }
+        self.block = block
+        for i in addresses.indices {
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &addresses[i], DispatchQueue.main, block)
+        }
+    }
+
+    deinit {
+        guard let block else { return }
+        for i in addresses.indices {
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &addresses[i], DispatchQueue.main, block)
+        }
+    }
+}

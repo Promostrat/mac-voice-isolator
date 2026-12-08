@@ -1,0 +1,56 @@
+name: Release
+
+# Push a tag like v1.0.0 to build and publish a release:
+#   git tag v1.0.0 && git push origin v1.0.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache dependencies and models
+        uses: actions/cache@v4
+        with:
+          path: |
+            Vendor
+            App/Vendor
+            .downloads
+          key: deps-${{ hashFiles('scripts/fetch-deps.sh') }}
+
+      - name: Build
+        run: scripts/build.sh
+
+      - name: Package
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG="MacVoiceIsolator-${VERSION}-macOS-arm64"
+          mkdir -p "dist/$PKG"
+          cp -R "build/Mac Voice Isolator.app" "dist/$PKG/"
+          cp -R build/driver/VoiceIsolator.driver "dist/$PKG/"
+          cp scripts/install-release.sh "dist/$PKG/install.sh"
+          cp scripts/uninstall.sh "dist/$PKG/uninstall.sh"
+          cp LICENSE THIRD_PARTY_NOTICES.md "dist/$PKG/"
+          chmod +x "dist/$PKG/"*.sh
+          (cd dist && ditto -c -k --keepParent "$PKG" "$PKG.zip")
+          echo "ZIP=dist/$PKG.zip" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ZIP" \
+            --title "Mac Voice Isolator $GITHUB_REF_NAME" \
+            --notes "Apple Silicon build for macOS 13 or later.
+
+          **Install:** unzip, then in Terminal run \`./install.sh\` from the unzipped folder. It asks for your password once to install the virtual microphone driver.
+
+          The app is not notarized by Apple. The install script clears the download quarantine flag so macOS lets it open.
+
+          See the [README](https://github.com/${{ github.repository }}#readme) for setup and usage."

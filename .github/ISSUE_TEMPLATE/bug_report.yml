@@ -1,0 +1,44 @@
+name: Bug report
+description: Something doesn't work or sounds wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Turn on "Only my voice"
+        2. Join a Zoom call with Voice Isolator Microphone selected
+        3. ...
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac model
+      placeholder: macOS 15.2, MacBook Pro M3
+    validations:
+      required: true
+  - type: input
+    id: mic
+    attributes:
+      label: Microphone and call app
+      placeholder: AirPods Pro, Google Meet in Chrome
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Downloaded release
+        - Built from source (scripts/install.sh)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Build output or error message
+      description: For build problems, paste the full output of scripts/build.sh.
+      render: shell
