@@ -32,7 +32,7 @@ clang++ -arch arm64 -mmacosx-version-min=13.0 -bundle \
 sed -e 's/${MACOSX_BUNDLE_EXECUTABLE_NAME}/VoiceIsolator/' \
     -e 's/${MACOSX_BUNDLE_GUI_IDENTIFIER}/agency.prompt-digital.VoiceIsolator.Driver/' \
     -e 's/${MACOSX_BUNDLE_BUNDLE_NAME}/VoiceIsolator/' \
-    -e 's/${MACOSX_BUNDLE_SHORT_VERSION_STRING}/1.0.0/g' \
+    -e 's/${MACOSX_BUNDLE_SHORT_VERSION_STRING}/1.1.0/g' \
     -e 's/${MACOSX_BUNDLE_COPYRIGHT}/Copyright (c) Prompt Digital/' \
     Driver/Info.plist.in > "$OUT/Contents/Info.plist"
 grep -q '\${' "$OUT/Contents/Info.plist" && { echo "Info.plist has unfilled values"; exit 1; }

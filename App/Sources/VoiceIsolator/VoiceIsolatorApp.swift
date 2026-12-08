@@ -21,12 +21,40 @@ struct VoiceIsolatorApp: App {
 @MainActor
 enum EnrollmentWindow {
     private static var window: NSWindow?
+    private static var closeObserver: NSObjectProtocol?
 
     static func show(controller: AppController) {
         if window == nil {
             let host = NSHostingController(rootView: EnrollmentView().environmentObject(controller))
             let w = NSWindow(contentViewController: host)
             w.title = "Train Your Voice"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            window = w
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: w, queue: .main
+            ) { _ in
+                Task { @MainActor in controller.enrollmentWindowClosed() }
+            }
+        }
+        controller.enrollmentWindowOpened()
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+/// Small window for the less common settings, so the menu bar panel keeps a
+/// fixed height (a menu bar window does not grow reliably when content expands).
+@MainActor
+enum SettingsWindow {
+    private static var window: NSWindow?
+
+    static func show(controller: AppController) {
+        if window == nil {
+            let host = NSHostingController(rootView: SettingsView().environmentObject(controller))
+            let w = NSWindow(contentViewController: host)
+            w.title = "Mac Voice Isolator Settings"
             w.styleMask = [.titled, .closable]
             w.isReleasedWhenClosed = false
             w.center()
@@ -87,26 +115,6 @@ struct MenuView: View {
             LevelRow(label: "Mic in", level: c.inputLevel)
             LevelRow(label: "Clean out", level: c.outputLevel)
 
-            DisclosureGroup("Advanced") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Picker("Latency", selection: $c.chunkMs) {
-                        Text("Lowest (20 ms, more CPU)").tag(20)
-                        Text("Balanced (40 ms)").tag(40)
-                        Text("Lowest CPU (80 ms)").tag(80)
-                    }
-                    HStack {
-                        Text("Output gain")
-                        Slider(value: $c.outputGainDB, in: -12...12, step: 1)
-                        Text("\(Int(c.outputGainDB)) dB").monospacedDigit().frame(width: 44, alignment: .trailing)
-                    }
-                    Text(String(format: "AI load: %.0f%% of real time", c.cpuLoad * 100))
-                        .font(.caption)
-                        .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
-                    Toggle("Launch at login", isOn: $c.launchAtLogin)
-                }
-                .padding(.top, 6)
-            }
-
             Divider()
 
             Text("In Zoom, Meet, Teams or Discord, pick **Voice Isolator Microphone** as your mic.")
@@ -115,6 +123,11 @@ struct MenuView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack {
+                Button {
+                    SettingsWindow.show(controller: c)
+                } label: {
+                    Label("Settings...", systemImage: "gearshape")
+                }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }
             }
@@ -139,11 +152,50 @@ struct MenuView: View {
             Label(error, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange).font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
+        } else if c.isIdle {
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Ready. Mic is off.", systemImage: "moon.zzz.fill")
+                    .foregroundStyle(.secondary).font(.callout)
+                Text("Turns on when a call app uses Voice Isolator Microphone.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         } else {
             Label("Listening to \(c.activeInputName)", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green).font(.callout)
                 .lineLimit(1)
         }
+    }
+}
+
+// MARK: - Settings window
+
+struct SettingsView: View {
+    @EnvironmentObject var c: AppController
+
+    var body: some View {
+        Form {
+            Picker("Latency", selection: $c.chunkMs) {
+                Text("Lowest (20 ms, more CPU)").tag(20)
+                Text("Balanced (40 ms)").tag(40)
+                Text("Lowest CPU (80 ms)").tag(80)
+            }
+            HStack {
+                Slider(value: $c.outputGainDB, in: -12...12, step: 1) {
+                    Text("Output gain")
+                }
+                Text("\(Int(c.outputGainDB)) dB")
+                    .monospacedDigit()
+                    .frame(width: 44, alignment: .trailing)
+            }
+            LabeledContent("AI load") {
+                Text(c.isIdle ? "Idle" : String(format: "%.0f%% of real time", c.cpuLoad * 100))
+                    .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
+            }
+            Toggle("Launch at login", isOn: $c.launchAtLogin)
+        }
+        .formStyle(.grouped)
+        .frame(width: 420)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 

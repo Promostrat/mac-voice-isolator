@@ -28,6 +28,8 @@ final class AppController: ObservableObject {
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
     @Published private(set) var hasVoiceSample = false
+    /// True while no call app is using the virtual mic: the real mic is closed.
+    @Published private(set) var isIdle = false
 
     // Enrollment.
     @Published private(set) var isRecording = false
@@ -46,11 +48,15 @@ final class AppController: ObservableObject {
     private var watcher: AudioDeviceWatcher?
     private var meterTimer: Timer?
     private var restartWork: DispatchWorkItem?
+    private var usageWatcher: VirtualMicUsageWatcher?
+    private var usageWatcherDevice: AudioDeviceID = 0
+    private var enrollmentWindowOpen = false
     private let defaults = UserDefaults.standard
 
     var menuBarIcon: String {
         if !isEnabled { return "mic.slash" }
         if errorText != nil || !driverInstalled { return "exclamationmark.triangle" }
+        if isIdle { return "waveform.circle" }
         return onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill"
     }
 
@@ -130,7 +136,8 @@ final class AppController: ObservableObject {
         inputs = AudioDevices.inputs()
         let wanted = AudioDevices.resolveInput(uid: selectedInputUID)
         let virtualPresent = AudioDevices.virtualMic() != nil
-        if wanted?.id != pipeline.inputDevice?.id || virtualPresent != driverInstalled || !pipeline.isRunning {
+        let inputChanged = pipeline.isRunning && wanted?.id != pipeline.inputDevice?.id
+        if inputChanged || virtualPresent != driverInstalled || (!pipeline.isRunning && micNeeded()) {
             restart()
         }
     }
@@ -144,6 +151,7 @@ final class AppController: ObservableObject {
             return
         }
         driverInstalled = true
+        watchUsage(of: virtualMic.id)
 
         guard micAllowed else {
             pipeline.stop()
@@ -156,6 +164,18 @@ final class AppController: ObservableObject {
             return
         }
 
+        activeInputName = input.name
+
+        // Keep the real microphone closed until a call app listens to the
+        // virtual mic (or the voice training window needs it).
+        guard micNeeded(virtualMic: virtualMic.id) else {
+            pipeline.stop()
+            isIdle = true
+            errorText = models == nil ? "AI models are missing from the app bundle." : nil
+            return
+        }
+        isIdle = false
+
         do {
             try pipeline.start(input: input, output: virtualMic, models: models,
                                options: currentOptions, voiceSample: voiceSample)
@@ -164,6 +184,47 @@ final class AppController: ObservableObject {
         } catch {
             errorText = error.localizedDescription
         }
+    }
+
+    /// Whether the real mic should be open right now. Drivers from before this
+    /// feature can't report listeners, so then the mic stays open as before.
+    private func micNeeded(virtualMic: AudioDeviceID? = nil) -> Bool {
+        if enrollmentWindowOpen { return true }
+        guard let id = virtualMic ?? AudioDevices.virtualMic()?.id else { return false }
+        guard let users = AudioDevices.virtualMicUsers(id) else { return true }
+        return users > 0
+    }
+
+    private func watchUsage(of device: AudioDeviceID) {
+        guard usageWatcherDevice != device else { return }
+        usageWatcherDevice = device
+        usageWatcher = VirtualMicUsageWatcher(device: device) { [weak self] in
+            Task { @MainActor in self?.usageChanged() }
+        }
+    }
+
+    private func usageChanged() {
+        let needed = micNeeded()
+        if needed && !pipeline.isRunning {
+            restart()
+        } else if !needed && pipeline.isRunning && !isRecording {
+            pipeline.stop()
+            isIdle = true
+            inputLevel = 0
+            outputLevel = 0
+            cpuLoad = 0
+        }
+    }
+
+    func enrollmentWindowOpened() {
+        enrollmentWindowOpen = true
+        usageChanged()
+    }
+
+    func enrollmentWindowClosed() {
+        if isRecording { cancelEnrollment() }
+        enrollmentWindowOpen = false
+        usageChanged()
     }
 
     private func tickMeters() {
