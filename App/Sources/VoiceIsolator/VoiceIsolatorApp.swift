@@ -48,6 +48,9 @@ enum EnrollmentWindow {
 
 struct MenuView: View {
     @EnvironmentObject var c: AppController
+    /// Remembered between openings, so the panel is measured at the right
+    /// height when it appears.
+    @AppStorage("showAdvanced") private var showAdvanced = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -94,7 +97,15 @@ struct MenuView: View {
             LevelRow(label: "Mic in", level: c.inputLevel)
             LevelRow(label: "Clean out", level: c.outputLevel)
 
-            DisclosureGroup("Advanced") {
+            // No animation: the menu bar window resizes to the new height in
+            // one step instead of clipping the bottom of the panel.
+            DisclosureGroup("Advanced", isExpanded: Binding(
+                get: { showAdvanced },
+                set: { newValue in
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) { showAdvanced = newValue }
+                })) {
                 VStack(alignment: .leading, spacing: 8) {
                     Picker("Latency", selection: $c.chunkMs) {
                         Text("Lowest (20 ms, more CPU)").tag(20)
@@ -128,6 +139,9 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 320)
+        // Report the full content height so the menu bar window grows and
+        // shrinks with the Advanced section.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
