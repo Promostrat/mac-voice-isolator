@@ -10,6 +10,8 @@ struct VoiceIsolatorApp: App {
     @StateObject private var menuBar: MenuBarIconModel
 
     init() {
+        // First: ping the driver so the virtual mic exists before the controller looks for it.
+        DriverHeartbeat.shared.start()
         let controller = AppController()
         self.controller = controller
         _menuBar = StateObject(wrappedValue: controller.menuBar)
@@ -167,8 +169,16 @@ struct MenuView: View {
 
             Divider()
 
-            LevelRow(label: "Mic in", level: c.inputLevel)
-            LevelRow(label: "Clean out", level: c.outputLevel)
+            VStack(alignment: .leading, spacing: 6) {
+                MicLevelRow(label: "Mic in", level: c.inputLevel, peakHold: c.inputPeakHold, clipped: c.inputClipped)
+                LevelRow(label: "Clean out", level: c.outputLevel, trailing: MicLevelRow.clippedWidth)
+                if let readout = c.voiceMatchReadout {
+                    Text(readout)
+                        .font(.caption).monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(readout.replacingOccurrences(of: "·", with: ","))
+                }
+            }
 
             Divider()
 
@@ -255,6 +265,7 @@ struct SettingsView: View {
                     .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
             }
             Toggle("Launch at login", isOn: $c.launchAtLogin)
+            VoiceTrainingSection()
             ReplayReportSection()
             Section("Diagnostics") {
                 Text("A local record of each dictation: start delay, CPU load, dropouts and problems. "
@@ -380,34 +391,23 @@ enum DiagnosticsExport {
     }
 }
 
-struct LevelRow: View {
-    let label: String
-    let level: Float
+/// Settings: each trained mic and how well its training recognises him.
+struct VoiceTrainingSection: View {
+    @EnvironmentObject var c: AppController
 
     var body: some View {
-        HStack {
-            Text(label).font(.caption).frame(width: 64, alignment: .leading)
-            LevelMeter(level: level)
-        }
-    }
-}
-
-struct LevelMeter: View {
-    let level: Float
-
-    var body: some View {
-        // Map -60...0 dBFS onto the bar.
-        let db = 20 * log10(max(level, 1e-6))
-        let fraction = CGFloat(max(0, min(1, (db + 60) / 60)))
-        GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.2))
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(fraction > 0.92 ? Color.red : Color.green)
-                    .frame(width: geo.size.width * fraction)
+        Section("Voice training") {
+            if c.voiceSamples.isEmpty {
+                Text("No mic is trained yet. Use Train my voice in the menu.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(c.voiceSamples.sorted { $0.value.micName < $1.value.micName }, id: \.key) { uid, info in
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(info.micName).bold()
+                    VoiceCheckView(check: c.voiceChecks[uid])
+                }
             }
         }
-        .frame(height: 8)
     }
 }
 
@@ -417,12 +417,16 @@ struct EnrollmentView: View {
     @EnvironmentObject var c: AppController
 
     private let script = """
-    Read this out loud in your normal voice, as if you were on a call:
+    Read this out loud in your normal voice, as if you were dictating or on a call. \
+    If you finish early, keep talking about anything until the bar fills.
 
-    "Hi everyone, thanks for joining. Before we start, I want to go over the plan \
-    for this week. We have a few new features to ship, some bugs to fix, and a \
-    couple of meetings with clients. If anything is unclear, just stop me and ask. \
-    The weather has been great lately, so maybe we can take the next meeting outside."
+    "Okay, so here's where I've got to today. I spent most of the morning going \
+    through emails and tidying up the project notes, and I think we're in pretty good \
+    shape. There are still a couple of things I want to check before we send anything \
+    out, mostly the numbers on the second page and the dates in the plan. If you've got \
+    a few minutes later this afternoon, maybe we can go through it together. Otherwise \
+    I'll keep going, and I'll send you a quick update before I head home. Oh, and \
+    remind me to book the room for Thursday, because last time we ended up in the kitchen."
     """
 
     var body: some View {
@@ -452,7 +456,12 @@ struct EnrollmentView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            LevelRow(label: "Mic", level: c.inputLevel)
+            VStack(alignment: .leading, spacing: 4) {
+                MicLevelRow(label: "Mic", level: c.inputLevel, peakHold: c.inputPeakHold, clipped: c.inputClipped)
+                Text("Speak so the peaks land in the green zone. If they stay well left of it, turn the mic gain up; if \"Clipped\" shows, turn it down.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if c.isRecording {
                 ProgressView(value: c.recordProgress) {
@@ -462,6 +471,9 @@ struct EnrollmentView: View {
 
             if let message = c.enrollMessage {
                 Text(message).font(.callout)
+            }
+            if c.hasVoiceSample && !c.isRecording {
+                VoiceCheckView(check: c.voiceChecks[c.activeInputUID])
             }
 
             HStack {

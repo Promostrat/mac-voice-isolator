@@ -53,6 +53,16 @@ struct RawCaptureInfo: Codable, Equatable {
     var micUID: String
     var micName: String
     var seconds: Double
+    /// Changes whenever the store starts over (after a reset, or on a different mic), so a
+    /// report can tell its snapshot's audio from audio merged since. nil for stores from
+    /// before this field existed (never started over since).
+    var epoch: String? = nil
+    /// Samples merged into this epoch so far (grows with every merge, also once the oldest
+    /// audio drops out). nil for stores from before this field existed.
+    var appended: Int? = nil
+
+    /// Samples merged so far, counting older stores' content as merged.
+    var appendedSoFar: Int { appended ?? Int((seconds * Double(RawCaptureStore.sampleRate)).rounded()) }
 }
 
 /// The newest 2 minutes of raw dictation audio, kept on disk for the replay
@@ -116,9 +126,13 @@ final class RawCaptureStore: @unchecked Sendable {
             return current ?? RawCaptureInfo(micUID: micUID, micName: micName, seconds: 0)
         }
         var samples: [Int16] = []
-        if let current, current.micUID == micUID {
-            samples = load()?.samples ?? []
-        } else if current != nil {
+        var epoch = UUID().uuidString
+        var appended = 0
+        if let current, current.micUID == micUID, let stored = load() {
+            samples = stored.samples
+            epoch = stored.info.epoch ?? ""
+            appended = stored.info.appendedSoFar
+        } else if current != nil, current?.micUID != micUID {
             // Names only: device UIDs never go in the log.
             log("replay audio: dictation on \(micName), a different mic from the collected audio; collection started over")
         }
@@ -129,7 +143,8 @@ final class RawCaptureStore: @unchecked Sendable {
         samples.append(contentsOf: newPart.map(Self.int16))
 
         let info = RawCaptureInfo(micUID: micUID, micName: micName,
-                                  seconds: Double(samples.count) / Double(Self.sampleRate))
+                                  seconds: Double(samples.count) / Double(Self.sampleRate),
+                                  epoch: epoch.isEmpty ? nil : epoch, appended: appended + newPart.count)
         do {
             try writeOwnerOnly(samples)
             defaults.set(try? JSONEncoder().encode(info), forKey: Self.infoKey)
@@ -153,6 +168,37 @@ final class RawCaptureStore: @unchecked Sendable {
         }
         let samples = data.withUnsafeBytes { Array($0.bindMemory(to: Int16.self)) }
         return (samples, info)
+    }
+
+    /// After a replay report of `snapshot` (the info returned by `load()` when the report
+    /// started): removes the audio the report used and keeps anything merged since, so
+    /// dictation recorded while the report ran isn't lost. Returns what the store holds
+    /// afterwards (nil when empty).
+    @discardableResult
+    func removeReported(_ snapshot: RawCaptureInfo) -> RawCaptureInfo? {
+        guard let current = info() else { return nil }
+        guard current.epoch == snapshot.epoch else {
+            // Started over since the snapshot (other mic, or damaged): all of it is newer.
+            return current
+        }
+        let newer = current.appendedSoFar - snapshot.appendedSoFar
+        guard newer > 0, let stored = load() else {
+            reset()
+            return nil
+        }
+        let keep = Array(stored.samples.suffix(newer))
+        var info = current
+        info.seconds = Double(keep.count) / Double(Self.sampleRate)
+        do {
+            try writeOwnerOnly(keep)
+            defaults.set(try? JSONEncoder().encode(info), forKey: Self.infoKey)
+            log(String(format: "replay audio: kept %.1f s recorded while the report ran", info.seconds))
+            return info
+        } catch {
+            log("replay audio: couldn't keep the audio recorded during the report (error \((error as NSError).code)); collection started over")
+            reset()
+            return nil
+        }
     }
 
     /// Deletes the audio and sets the count back to 0.

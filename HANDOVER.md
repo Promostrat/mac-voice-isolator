@@ -1,6 +1,6 @@
 # Mac Voice Isolator (Promostrat fork): handover
 
-Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook Pro)
+Last audited: v1.3.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook Pro)
 
 ## Start here
 - **What this is:** Caleb's fork of `ilirhushi/mac-voice-isolator`, a menu bar app plus CoreAudio virtual mic that
@@ -16,10 +16,12 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
   "best setting" advice are unreliable. Speaker gate output kept fragments of that speech and dropped others. Level
   gate passed almost everything (all stretches −41 to −48 dBFS, near his trained −45, so level can't separate them
   either). Input level is low (peaks −28 dBFS).
-- **The next step (next week, Caleb is away until then):** (1) the driver hides Voice Isolator Microphone when the app
-  isn't running; (2) the report warns when the voice match can't separate the speakers, and doesn't give advice then;
-  (3) Caleb turns the Hollyland gain up and retrains; (4) a recording where Caleb marks which parts are his, to judge
-  the voice match against the truth.
+- **1.3.0 installed (10 Dec, evening):** mic hidden while the app is closed (verified live), clip meter, 30 s training
+  with a quality score and personal threshold, live voice-match readout, honest report. Caleb confirmed the T3 Code
+  sentence in the first report was his.
+- **The next step (next week):** Caleb turns the Hollyland gain up (watch the Clipped flag) and retrains (30 s); checks
+  the training score in Settings; watches the live readout while colleagues talk; then a fresh replay report. Ideally a
+  recording where he marks which parts are his, to judge the voice match against the truth.
 - **Waiting on Caleb:** next week's session; listening to `raw-audio.wav` to say which parts are his, if he wants to.
 
 ## The brief (current)
@@ -50,6 +52,8 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 
 ## Roadmap
 ### Built
+- Mic hidden while app closed (driver heartbeat), clip meter, 30 s training + quality score + personal threshold,
+  live readout, report separability warning, report keeps mid-run dictation (v1.3.0)
 - Replay report, voice gates (level, speaker, speaker + voice filter), Speaker gate default, phantom-listener fix,
   plain icon (v1.2.0)
 - Per-mic voice training, red alert icon, diagnostics file plus Markdown export in Settings, session summaries (v1.1.2)
@@ -61,9 +65,7 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 ### Blocked
 - Real-voice validation — needs Caleb's enrolment and office use — since 2026-12-10
 ### Still to build
-1. **Next:** driver hides the virtual mic while the app isn't running (crash-safe: the driver must notice the app is
-   gone, not rely on a quit message). Then the report's speaker-separation warning. Also: dictation during a report
-   run is wiped with the reset (clear only the audio the report used).
+1. **Next:** a labelled test recording ("Check my setup", docs/ideas.md) if the readout and report stay ambiguous.
 2. Reconsider the default mode: the Speaker gate is unproven on his real voice (first report: voice match unreliable).
 3. At the log review: remove the worker-thread raise (it can't reach ONNX Runtime's workers) or replace it.
 4. Refactor the processing core around the mode his replay report picks (see docs/ideas.md).
@@ -82,7 +84,7 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 |---|---|
 | `App/Sources/VoiceIsolator/` | Swift app: `AppController` (state, warnings), `Processor` (model thread, `ModelCache`), `AudioPipeline`, UI |
 | `App/Sources/CAudioIO/` | C realtime rings, AUHAL callbacks, worker-thread priority helper |
-| `Driver/` | HAL virtual mic (libASPL) |
+| `Driver/` | HAL virtual mic (libASPL); heartbeat: device exists only while the app pings it |
 | `scripts/` | `build.sh`, `install.sh`, `uninstall.sh`, `fetch-deps.sh` |
 | `docs/fork/` | security review, fork change log |
 | `VERSION` | fork version, stamped into the app by `build.sh` |
@@ -97,6 +99,7 @@ Git-ignored and recreated by `scripts/fetch-deps.sh`: `Vendor/`, `App/Vendor/`, 
 ## Known issues and gotchas
 - Neural Engine/CoreML route tested 10 Dec: VoxLock runs ~6x slower and outputs NaN; not viable without re-exporting
   the model (days, high risk).
+- Driver and app must be installed together: the new driver shows no mic until the app pings it.
 - Gates delay audio 0.3 s: if an app stops reading right after the last word, that last 0.3 s is lost.
 - Speaker gate: the first 0.5 s of fresh speech is let through on level alone, so a colleague as loud as Caleb leaks
   ~0.17 s at each start. Real office numbers still unknown.
@@ -112,6 +115,7 @@ Git-ignored and recreated by `scripts/fetch-deps.sh`: `Vendor/`, `App/Vendor/`, 
 - If Voice Isolator Microphone becomes the system default input, pick the Hollyland explicitly in the app.
 
 ## Recent sessions
+- 2026-12-10 (late, v1.3.0): two builders + adversarial review (no Critical; fix round done); installed and tested live.
 - 2026-12-10 (evening): first real replay report (747 s on a very busy Mac); voice match unreliable on office audio;
   Caleb asked for the virtual mic to disappear when the app isn't running. Paused until next week.
 - 2026-12-10 (v1.2.0): replay report (two builders), Neural Engine research (no), voice gates (builder), Speaker

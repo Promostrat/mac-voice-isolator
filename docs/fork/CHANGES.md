@@ -4,6 +4,31 @@ Upstream: https://github.com/ilirhushi/mac-voice-isolator (remote `upstream`, fe
 Baseline: tag `baseline-upstream-v1.1.0` (upstream `18fa327`). Fork version lives in `VERSION`.
 The driver is unchanged from upstream; every change below is in the app or the scripts.
 
+## 1.3.0 (10 Dec 2026): mic hidden while the app is closed; better training; honest report
+
+- **Voice Isolator Microphone only exists while the app runs** (Caleb's request; first change to the
+  driver). The app pings the driver every second through a settable custom property on the plugin
+  object (`'viHb'`, goodbye `'viBy'`); after 5 s without a ping (uptime clock, so sleep doesn't count)
+  the driver removes the device, so apps fall back to their next mic. A goodbye only ages the last
+  ping (1.5 s grace) so a second app copy quitting can't pull the mic from the running one. The
+  listener count is cleared across removal. App Nap is off for the app so the ping keeps time.
+  Driver tests: `Tests/heartbeat_policy_test.cpp`, `Tests/driver_heartbeat_test.cpp` (loads the built
+  driver with a fake host). Live on the MacBook Pro: present while running, gone 3 s after quit and
+  within 7 s of `kill -9`, back on relaunch, recording works after re-add, coreaudiod unaffected.
+- **Mic meter:** target zone (−12 to −6 dBFS), 2 s peak hold, red "Clipped" for 3 s at ≥ −1 dBFS;
+  session summary logs the peak and clipping.
+- **Voice training:** 30 s with a longer script; the reference is the average of 1.5 s windows of
+  speech; a quality score (good/fair/poor) after training and per mic in Settings; level advice
+  (too quiet / clipped). The speaker threshold is personal: 10th percentile of his own windows
+  minus 0.10, clamped to 0.35–0.45. Profiles are built off the processing thread; until ready, the
+  panel says loudly that other voices aren't being removed.
+- **Live readout** in the panel: voice match score, you / not you, gate open or closed.
+- **Replay report:** warns at the top and gives no best setting when the voice match can't separate
+  the speakers (over a third of stretches within ±0.10 of the threshold, or medians under 0.25
+  apart, or only one group); always prints the threshold and training score. Dictation recorded
+  while a report runs is kept.
+- Meter timer runs only while audio runs: idle 0.0% CPU, 0 idle wake-ups (measured).
+
 ## 1.2.0 (10 Dec 2026): replay report and voice gates
 
 - **Replay report** (Settings): collects the newest 2 minutes of raw dictation audio on disk

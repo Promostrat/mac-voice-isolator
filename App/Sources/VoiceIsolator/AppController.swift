@@ -30,7 +30,10 @@ final class AppController: ObservableObject {
     @Published private(set) var micAllowed = true
     @Published private(set) var modelsFound = true
     @Published private(set) var errorText: String? {
-        didSet { if errorText != oldValue { Diag.note("status error: \(errorText ?? "none")") } }
+        didSet {
+            if errorText != oldValue { Diag.note("status error: \(errorText ?? "none")") }
+            menuBar.update(menuBarIcon)
+        }
     }
     /// Problems that mean "Only my voice" isn't protecting you right now: the voice
     /// filter not filtering, processing falling behind, or no voice training for
@@ -38,6 +41,14 @@ final class AppController: ObservableObject {
     @Published private(set) var warningText: String? {
         didSet { if warningText != oldValue { Diag.note("status warning: \(warningText ?? "none")") } }
     }
+    private var peakHoldUntil = Date.distantPast
+    private var clipUntil = Date.distantPast
+    /// This session's highest mic peak and how many meter ticks clipped (session summary).
+    private var sessionMaxPeak: Float = 0
+    private var sessionClipTicks = 0
+    private var readoutTicks = 0
+    /// Serial queue for reading trainings from disk for their checks (off the main thread).
+    private let voiceCheckQueue = DispatchQueue(label: "VoiceIsolator.VoiceCheck", qos: .utility)
     private var lastOverflows: UInt32 = 0
     private var behindTicks = 0
     private var logTicks = 0
@@ -47,12 +58,23 @@ final class AppController: ObservableObject {
     static let modelIdleTimeout: TimeInterval = 60 * 60
     private var modelIdleWork: DispatchWorkItem?
     @Published private(set) var inputLevel: Float = 0
+    /// Highest recent mic peak: holds `peakHoldSeconds`, then falls (meter marker).
+    @Published private(set) var inputPeakHold: Float = 0
+    /// The mic's true sample peak reached `clipLevel` within the last `clipShowSeconds`.
+    @Published private(set) var inputClipped = false
+    /// Gate modes, while audio runs: the live "sounds like you" line; nil otherwise.
+    @Published private(set) var voiceMatchReadout: String?
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
     /// Voice training per microphone (Caleb, 10 Dec 2026): a collar mic and the
     /// built-in mic make the same voice sound different, so each gets its own.
     @Published private(set) var voiceSamples: [String: VoiceSampleInfo] = [:]
     @Published private(set) var activeInputUID = ""
+    /// How well each mic's training recognises him (keyed by mic UID, in memory only).
+    @Published private(set) var voiceChecks: [String: VoiceCheck] = [:]
+    /// Fingerprint of each mic's stored training, so a check that finishes after the
+    /// training was deleted or replaced changes nothing.
+    private var trainingKeys: [String: String] = [:]
     /// Trained on the mic in use right now.
     var hasVoiceSample: Bool { voiceSamples[activeInputUID] != nil }
     var hasAnyVoiceSample: Bool { !voiceSamples.isEmpty }
@@ -87,7 +109,9 @@ final class AppController: ObservableObject {
         didSet { setLaunchAtLogin(launchAtLogin) }
     }
 
-    static let enrollSeconds = 12.0
+    /// 30 s (was 12): more windows for his voice reference and its quality check
+    /// (Caleb, 10 Dec 2026).
+    static let enrollSeconds = 30.0
 
     private let pipeline = AudioPipeline()
     private let models = ModelFiles.inBundle()
@@ -133,6 +157,7 @@ final class AppController: ObservableObject {
             ? AudioDevices.resolveInput(uid: "") : AudioDevices.inputs().first { $0.uid == selectedInputUID })
         voiceSamples = VoiceSampleStore.all()
         Diag.note("app \(Self.appVersion) launched; voice trained on: \(voiceSamples.values.map(\.micName).sorted().joined(separator: ", ").ifEmpty("no mics"))")
+        checkVoiceTrainings()
 
         applyRawCaptureInfo(rawStore.info())
         // Keep the current session's audio when the app quits mid-dictation.
@@ -145,9 +170,9 @@ final class AppController: ObservableObject {
         watcher = AudioDeviceWatcher { [weak self] in
             Task { @MainActor in self?.devicesChanged() }
         }
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tickMeters() }
-        }
+        // The meter timer runs only while audio runs (startMeters/stopMeters): App Nap is off
+        // app-wide for the driver heartbeat, so an always-on 15 Hz timer would wake the
+        // idle app forever. Status and the icon update from events (refreshStatus).
 
         ModelCache.recordBaselineThreads()
         preloadModels()
@@ -216,6 +241,7 @@ final class AppController: ObservableObject {
     private func pushOptions() {
         pipeline.processor?.update(options: currentOptions)
         if !pipeline.isRunning { preloadModels() }
+        refreshStatus()
     }
 
     private func devicesChanged() {
@@ -239,10 +265,17 @@ final class AppController: ObservableObject {
     }
 
     func restart() {
-        defer { startupChecked = true }
+        defer {
+            startupChecked = true
+            refreshStatus()
+        }
         inputs = AudioDevices.inputs()
         guard let virtualMic = AudioDevices.virtualMic() else {
             stopAudio(reason: "virtual mic driver missing")
+            // When the virtual mic comes back it may have the same ID: drop the old
+            // watcher so watchUsage registers afresh.
+            usageWatcher = nil
+            usageWatcherDevice = 0
             driverInstalled = false
             errorText = PipelineError.noVirtualMic.localizedDescription
             Diag.error("not starting: virtual mic driver not found")
@@ -291,6 +324,7 @@ final class AppController: ObservableObject {
             modelIdleWork?.cancel()
             try pipeline.start(input: input, output: virtualMic, models: models,
                                options: currentOptions, voiceSample: voiceSample)
+            startMeters()
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
             Diag.note("audio started on \(input.name): only my voice \(currentOptions.onlyMyVoice ? isolationMode.title : "off"), noise filter \(removeNoise ? "on" : "off"), \(chunkMs) ms, gain \(Int(outputGainDB)) dB")
         } catch {
@@ -308,15 +342,48 @@ final class AppController: ObservableObject {
             let isolating = currentOptions.onlyMyVoice
             let mode = isolating ? isolationMode.title + (s.voiceFilterDown ? " DOWN" : "") : "off"
             let gate = isolating ? s.gateOpenFraction.map { ", gate open \(Int(($0 * 100).rounded()))%" } ?? "" : ""
-            Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), only my voice \(mode)\(gate)")
+            let peak = sessionMaxPeak > 0 ? String(format: "%.1f dBFS", 20 * log10(sessionMaxPeak)) : "silent"
+            let clip = sessionClipTicks > 0 ? "yes (\(String(format: "%.1f", Double(sessionClipTicks) / MicMeter.ticksPerSecond)) s)" : "no"
+            Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), only my voice \(mode)\(gate), mic peak \(peak), clipped \(clip)")
         }
+        sessionMaxPeak = 0
+        sessionClipTicks = 0
         let processor = pipeline.processor
         let mic = pipeline.inputDevice
         pipeline.stop()
         if let processor, let mic {
             collectRawAudio(processor.takeRawAudio(), mic: mic)
         }
+        stopMeters()
         scheduleModelIdleDrop()
+        refreshStatus()
+    }
+
+    /// The 15 Hz meter timer, only while audio runs.
+    private func startMeters() {
+        guard meterTimer == nil else { return }
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / MicMeter.ticksPerSecond, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickMeters() }
+        }
+    }
+
+    /// Stops the timer and sets the meters to rest, so nothing redraws while idle.
+    private func stopMeters() {
+        meterTimer?.invalidate()
+        meterTimer = nil
+        setIfChanged(\.inputLevel, 0)
+        setIfChanged(\.outputLevel, 0)
+        setIfChanged(\.inputPeakHold, 0)
+        setIfChanged(\.inputClipped, false)
+        setIfChanged(\.voiceMatchReadout, nil)
+        setIfChanged(\.cpuLoad, 0)
+        peakHoldUntil = .distantPast
+        clipUntil = .distantPast
+        readoutTicks = 0
+        behindTicks = 0
+        logTicks = 0
+        lastLoggedUnderruns = 0
+        lastLoggedOverflows = 0
     }
 
     // MARK: - Replay report: collecting audio
@@ -370,9 +437,6 @@ final class AppController: ObservableObject {
         } else if !needed && pipeline.isRunning && !isRecording {
             stopAudio(reason: "no app using the virtual mic")
             isIdle = true
-            inputLevel = 0
-            outputLevel = 0
-            cpuLoad = 0
         }
     }
 
@@ -394,17 +458,14 @@ final class AppController: ObservableObject {
         // unconditional writes kept the app at ~30% CPU while idle.
         setIfChanged(\.inputLevel, Self.meterFalloff(levels.input, inputLevel))
         setIfChanged(\.outputLevel, Self.meterFalloff(levels.output, outputLevel))
-        defer { menuBar.update(menuBarIcon) }
-        var warning: String?
-        if isEnabled, onlyMyVoice, !activeInputUID.isEmpty, !hasVoiceSample {
-            warning = "\"Only my voice\" is on, but your voice isn't trained on \(activeInputName). "
-                + "Other voices are NOT being removed. Use Train my voice."
-        } else if isEnabled, onlyMyVoice, let models, isolationMode.gateKind != nil, !models.hasGateModels {
-            // Shown even while idle: the install is missing the gate models.
-            warning = "The \(isolationMode.title.lowercased()) needs speech models that are missing from the app, "
-                + "so other voices are NOT being removed. Reinstall the app, or pick Voice filter."
+        updatePeakAndClip(levels.input, now: Date())
+        let stats = pipeline.processor?.currentStats()
+        readoutTicks += 1
+        if readoutTicks >= MicMeter.readoutEveryTicks || stats == nil {
+            readoutTicks = 0
+            setIfChanged(\.voiceMatchReadout, stats?.voiceMatch.map(MicMeter.readout))
         }
-        if let stats = pipeline.processor?.currentStats() {
+        if let stats {
             setIfChanged(\.cpuLoad, (stats.load * 100).rounded() / 100)
             // Input ring overflowing or load above real time means audio is being dropped.
             let overflows = pipeline.overflows
@@ -423,6 +484,25 @@ final class AppController: ObservableObject {
                 lastLoggedUnderruns = u
                 lastLoggedOverflows = o
             }
+        }
+        refreshStatus(stats)
+    }
+
+    /// Recomputes the warning line and the menu bar icon. Called every meter tick while audio
+    /// runs, and on every event that can change them while idle (settings, training, mic and
+    /// driver changes, start and stop), since there is no timer then.
+    private func refreshStatus(_ known: Processor.Stats?? = nil) {
+        let stats = known ?? pipeline.processor?.currentStats()
+        var warning: String?
+        if isEnabled, onlyMyVoice, !activeInputUID.isEmpty, !hasVoiceSample {
+            warning = "\"Only my voice\" is on, but your voice isn't trained on \(activeInputName). "
+                + "Other voices are NOT being removed. Use Train my voice."
+        } else if isEnabled, onlyMyVoice, let models, isolationMode.gateKind != nil, !models.hasGateModels {
+            // Shown even while idle: the install is missing the gate models.
+            warning = "The \(isolationMode.title.lowercased()) needs speech models that are missing from the app, "
+                + "so other voices are NOT being removed. Reinstall the app, or pick Voice filter."
+        }
+        if let stats {
             if let modelError = stats.modelError {
                 warning = modelError
             } else if stats.voiceFilterDown && hasVoiceSample {
@@ -431,13 +511,21 @@ final class AppController: ObservableObject {
                 warning = "Processing can't keep up, so audio is dropping out. "
                     + "Try Latency: Lowest CPU in Settings, or close heavy apps."
             }
-        } else {
-            behindTicks = 0
-            logTicks = 0
-            lastLoggedUnderruns = 0
-            lastLoggedOverflows = 0
         }
         if warning != warningText { warningText = warning }
+        menuBar.update(menuBarIcon)
+    }
+
+    /// Peak-hold marker and the "Clipped" flag, from this tick's true sample peak. Values
+    /// only change (and so only publish) while audio runs or while they fall back to 0.
+    private func updatePeakAndClip(_ peak: Float, now: Date) {
+        if pipeline.isRunning {
+            sessionMaxPeak = max(sessionMaxPeak, peak)
+            if peak >= MicMeter.clipLevel { sessionClipTicks += 1 }
+        }
+        if peak >= MicMeter.clipLevel { clipUntil = now.addingTimeInterval(MicMeter.clipShowSeconds) }
+        setIfChanged(\.inputClipped, now < clipUntil)
+        setIfChanged(\.inputPeakHold, MicMeter.peakHold(peak: peak, held: inputPeakHold, now: now, holdUntil: &peakHoldUntil))
     }
 
     private static func meterFalloff(_ peak: Float, _ current: Float) -> Float {
@@ -478,6 +566,7 @@ final class AppController: ObservableObject {
             enrollMessage = "The microphone went away while recording. Try again."
             return
         }
+        recordProgress = 0
         let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, samples.count)))
         let peak = samples.reduce(0) { max($0, abs($1)) }
         Diag.note(String(format: "voice training on %@: level %.1f dBFS, peak %.1f dBFS", mic.name,
@@ -489,16 +578,104 @@ final class AppController: ObservableObject {
         }
         do {
             try VoiceSampleStore.save(samples, mic: mic)
-            voiceSamples = VoiceSampleStore.all()
-            voiceSample = samples
-            pipeline.processor?.update(voiceSample: samples)
-            onlyMyVoice = true
-            pushOptions()
-            enrollMessage = "Done. \"Only my voice\" is now on for \(mic.name)."
         } catch {
             enrollMessage = "Couldn't save the voice sample: \(error.localizedDescription)"
             Diag.error("voice sample save failed: \(error.localizedDescription)")
+            return
         }
+        voiceSamples = VoiceSampleStore.all()
+        let key = VoiceProfile.key(for: samples)
+        trainingKeys[mic.uid] = key
+        enrollMessage = "Saved your voice for \(mic.name)."
+        refreshStatus()
+        // Check the new training before the gates use it: building his voice profile takes
+        // a few seconds, which must not stall the processing thread. The sample goes to the
+        // processor once the check is done (passed or failed, said out loud).
+        let onlyMyVoiceBefore = onlyMyVoice
+        checkVoiceTraining(micUID: mic.uid, micName: mic.name, sample: samples) { [weak self] check in
+            guard let self else { return }
+            // Deleted or retrained meanwhile: this training is gone, apply nothing.
+            guard self.trainingKeys[mic.uid] == key else { return }
+            if self.activeInputUID == mic.uid {
+                self.voiceSample = samples
+                self.pipeline.processor?.update(voiceSample: samples)
+            }
+            // Turn "Only my voice" on only for a training that passed its check, and only if
+            // he didn't switch it himself while it was being checked.
+            let turnOn: Bool
+            if case .ready = check { turnOn = self.onlyMyVoice == onlyMyVoiceBefore && !self.onlyMyVoice } else { turnOn = false }
+            if turnOn { self.onlyMyVoice = true } else { self.pushOptions() }
+            switch check {
+            case .ready:
+                self.enrollMessage = self.onlyMyVoice
+                    ? "Done. \"Only my voice\" is now on for \(mic.name)."
+                    : "Done. Your voice training for \(mic.name) is ready."
+            case .failed:
+                self.enrollMessage = "Saved, but it couldn't be checked, so \"Only my voice\" wasn't turned on (see below)."
+            case .checking:
+                break
+            }
+        }
+    }
+
+    // MARK: - Voice training checks
+
+    /// Checks every trained mic that hasn't been checked in this run: cached profiles load
+    /// at once; a training without one (e.g. from before this check existed) is checked
+    /// once in the background and cached.
+    private func checkVoiceTrainings() {
+        for (uid, info) in voiceSamples where voiceChecks[uid] == nil {
+            voiceChecks[uid] = .checking
+            voiceCheckQueue.async { [weak self] in
+                guard let sample = VoiceSampleStore.load(micUID: uid) else {
+                    Diag.note("voice training check on \(info.micName) FAILED: the recording couldn't be read")
+                    Task { @MainActor in self?.setVoiceCheck(uid, key: nil, .failed("the training recording couldn't be read. Record again.")) }
+                    return
+                }
+                let key = VoiceProfile.key(for: sample)
+                Task { @MainActor in
+                    guard let self, self.voiceSamples[uid] != nil, self.trainingKeys[uid] == nil else { return }
+                    self.trainingKeys[uid] = key
+                    self.checkVoiceTraining(micUID: uid, micName: info.micName, sample: sample, then: nil)
+                }
+            }
+        }
+    }
+
+    /// Builds (or loads) the voice profile for one training in the background (the store's
+    /// build queue, with its own models), then publishes the result and logs it. If the
+    /// training was deleted or replaced meanwhile, the result is dropped and any profile
+    /// written for it is removed.
+    private func checkVoiceTraining(micUID: String, micName: String, sample: [Float], then: ((VoiceCheck) -> Void)?) {
+        voiceChecks[micUID] = .checking
+        let key = VoiceProfile.key(for: sample)
+        let started = Date()
+        VoiceProfileStore.ensure(sample: sample, speakerModel: models?.speaker, vadModel: models?.vad) { [weak self] result in
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            Task { @MainActor in
+                guard let self else { return }
+                guard self.trainingKeys[micUID] == key else {
+                    VoiceProfileStore.forget(sample) // finished after a delete: leave nothing behind
+                    return
+                }
+                let check: VoiceCheck
+                switch result {
+                case let .success(p):
+                    check = .ready(p)
+                    Diag.note("voice training check on \(micName) (\(ms) ms): \(p.logLine)")
+                case let .failure(f):
+                    check = .failed(f.message)
+                    Diag.note("voice training check on \(micName) FAILED (\(ms) ms): \(f.message)")
+                }
+                self.setVoiceCheck(micUID, key: key, check)
+                then?(check)
+            }
+        }
+    }
+
+    /// Only for the training still stored for that mic.
+    private func setVoiceCheck(_ uid: String, key: String?, _ check: VoiceCheck) {
+        voiceChecks[uid] = voiceSamples[uid] != nil && (key == nil || trainingKeys[uid] == key) ? check : nil
     }
 
     /// Deletes the training for the mic in use (other mics keep theirs).
@@ -506,6 +683,8 @@ final class AppController: ObservableObject {
         VoiceSampleStore.delete(micUID: activeInputUID)
         Diag.note("voice training deleted for \(activeInputName)")
         voiceSamples = VoiceSampleStore.all()
+        voiceChecks[activeInputUID] = nil
+        trainingKeys[activeInputUID] = nil
         voiceSample = nil
         if voiceSamples.isEmpty { onlyMyVoice = false }
         pipeline.processor?.update(voiceSample: nil)
@@ -562,13 +741,13 @@ final class AppController: ObservableObject {
             }
         }
         // Back on the main thread once the engine is done (or the audio can't be read).
-        let finish: @Sendable (ReplayOutcome, [Int16]) -> Void = { [weak self] outcome, raw in
-            Task { @MainActor in self?.finishReplay(outcome, folder: folder, started: started, raw: raw) }
+        let finish: @Sendable (ReplayOutcome, [Int16], RawCaptureInfo?) -> Void = { [weak self] outcome, raw, snapshot in
+            Task { @MainActor in self?.finishReplay(outcome, folder: folder, started: started, raw: raw, snapshot: snapshot) }
         }
         let store = rawStore
         store.queue.async {
             guard let stored = store.load() else {
-                finish(.failed("The collected audio couldn't be read. It has been cleared; dictate for 2 more minutes and try again."), [])
+                finish(.failed("The collected audio couldn't be read. It has been cleared; dictate for 2 more minutes and try again."), [], nil)
                 return
             }
             let voice = VoiceSampleStore.load(micUID: stored.info.micUID)
@@ -577,7 +756,7 @@ final class AppController: ObservableObject {
                                         micName: stored.info.micName, voiceSample48k: voice,
                                         current: settings, models: models)
                 let markdown = ReplayEngine.run(input, progress: relay.send, isCancelled: { cancel.isSet })
-                finish(markdown.map { .finished($0) } ?? .cancelled, stored.samples)
+                finish(markdown.map { .finished($0) } ?? .cancelled, stored.samples, stored.info)
             }
         }
     }
@@ -594,7 +773,7 @@ final class AppController: ObservableObject {
         case failed(String)
     }
 
-    private func finishReplay(_ outcome: ReplayOutcome, folder: URL, started: Date, raw: [Int16]) {
+    private func finishReplay(_ outcome: ReplayOutcome, folder: URL, started: Date, raw: [Int16], snapshot: RawCaptureInfo?) {
         func end(_ message: String) {
             replayRunning = false
             replayCancel = nil
@@ -618,6 +797,7 @@ final class AppController: ObservableObject {
             let store = rawStore
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 var failure: Int?
+                var left: RawCaptureInfo?
                 do {
                     try report.write(to: folder.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
                     try RawCaptureStore.wavData(raw).write(to: folder.appendingPathComponent("raw-audio.wav"), options: .atomic)
@@ -625,8 +805,9 @@ final class AppController: ObservableObject {
                     failure = (error as NSError).code
                 }
                 if failure == nil {
-                    // Start collecting afresh only once the report is safely saved.
-                    store.queue.sync { store.reset() }
+                    // Once the report is safely saved, remove only the audio it used: dictation
+                    // merged while it ran stays collected.
+                    store.queue.sync { left = snapshot.flatMap { store.removeReported($0) } }
                 }
                 Task { @MainActor in
                     guard let self else { return }
@@ -634,9 +815,11 @@ final class AppController: ObservableObject {
                         Diag.error("replay report failed: couldn't write the files (error \(failure))")
                         end("Couldn't save the report files. The collected audio is kept; try another folder.")
                     } else {
-                        Diag.note("replay report finished in \(Int(Date().timeIntervalSince(started))) s; collected audio cleared")
-                        self.applyRawCaptureInfo(nil)
-                        end("Saved report.md and raw-audio.wav to the folder you chose.")
+                        let kept = Int(left?.seconds ?? 0)
+                        Diag.note("replay report finished in \(Int(Date().timeIntervalSince(started))) s; reported audio cleared\(kept > 0 ? ", \(kept) s recorded since kept" : "")")
+                        self.applyRawCaptureInfo(left)
+                        end("Saved report.md and raw-audio.wav to the folder you chose."
+                            + (kept > 0 ? " Dictation recorded while it ran is kept (\(ReplayReportSection.minutesSeconds(kept)))." : ""))
                     }
                 }
             }
@@ -808,6 +991,9 @@ enum VoiceSampleStore {
 
     static func save(_ samples: [Float], mic: AudioDevice) throws {
         let file = url(micUID: mic.uid)
+        // The old training's cached voice profile goes with it.
+        if let old = load(micUID: mic.uid) { VoiceProfileStore.forget(old) }
+        VoiceProfileStore.allow(samples)
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         try data.write(to: file, options: .atomic)
         // Owner-only: this is a recording of your voice.
@@ -818,6 +1004,7 @@ enum VoiceSampleStore {
     }
 
     static func delete(micUID: String) {
+        if let old = load(micUID: micUID) { VoiceProfileStore.forget(old) }
         try? FileManager.default.removeItem(at: url(micUID: micUID))
         var index = all()
         index[micUID] = nil

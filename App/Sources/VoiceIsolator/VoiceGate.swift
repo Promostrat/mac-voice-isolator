@@ -94,9 +94,8 @@ final class VoiceGate {
     /// most ~0.2 s, while his own first word is kept even when he speaks well below his
     /// training level (with 6 dB, his first 300 ms lost ~9 dB once he spoke 9 dB quieter).
     static let firstMomentsWindowDB: Float = 12
-    /// Cosine similarity at or above which a voice counts as his. Checked on the synthetic
-    /// bench (10 Dec 2026): his 1 s windows 0.65 to 0.85, colleagues -0.01 to 0.40.
-    static let speakerThreshold: Float = 0.45
+    /// The similarity at or above which a voice counts as his is personal: it comes from his
+    /// training on each mic (`VoiceProfile.personalThreshold`, used by the replay report too).
     static let embedEveryMs = 250
     static let embedWindowMs = 1000
     /// First embedding of a fresh stretch of speech: below ~0.5 s the embedding is too
@@ -109,14 +108,19 @@ final class VoiceGate {
     /// What the gate knows about his voice on one mic, from his training recording.
     struct Reference {
         var speechLevelDB: Float
-        var embedding: [Float]?
+        /// His voice (reference embedding, quality and personal threshold); nil for a
+        /// level-only reference.
+        var voice: VoiceProfile?
+        var embedding: [Float]? { voice?.embedding }
     }
 
     /// His typical speech level (median short-term level of the speech in the training
     /// recording, measured exactly as the live gate measures) and, when an embedder is
-    /// given, his voice embedding. nil if the training holds no usable speech, or the
-    /// embedding fails.
-    static func reference(sample48k: [Float], embedder: SpeakerEmbedder?) -> Reference? {
+    /// asked, his voice profile from `voiceProfile` (the live path passes a cache lookup that
+    /// never builds; the replay report may build). Fails when the training's speech level
+    /// can't be measured, or the voice profile isn't available.
+    static func reference(sample48k: [Float],
+                          voiceProfile: (() -> Result<VoiceProfile, VoiceProfile.Failure>)?) -> Result<Reference, VoiceProfile.Failure> {
         let frame = rate * frameMs / 1000
         var meter = LevelMeter()
         var levels: [Float] = []
@@ -128,20 +132,20 @@ final class VoiceGate {
             i += frame
         }
         levels.removeFirst(min(levels.count, levelSpanMs / frameMs - 1)) // until the window is full
-        guard levels.count >= 100 else { return nil }
+        guard levels.count >= 100 else { return .failure(.noSpeechLevel) }
         let sorted = levels.sorted()
         let loud = sorted[sorted.count * 95 / 100]
         // Speech frames: within 25 dB of the loudest 5%. Pauses and breaths fall below.
         let speech = sorted.filter { $0 >= loud - 25 }
-        guard loud > -70, !speech.isEmpty else { return nil }
-        var ref = Reference(speechLevelDB: speech[speech.count / 2], embedding: nil)
-        if let embedder {
-            guard let rs = StreamResampler(from: Double(rate), to: Double(SpeakerEmbedder.sampleRate)) else { return nil }
-            let s16 = rs.process(sample48k)
-            guard let e = embedder.embedding(s16[...]) else { return nil }
-            ref.embedding = e
+        guard loud > -70, !speech.isEmpty else { return .failure(.noSpeechLevel) }
+        var ref = Reference(speechLevelDB: speech[speech.count / 2], voice: nil)
+        if let voiceProfile {
+            switch voiceProfile() {
+            case let .success(p): ref.voice = p
+            case let .failure(f): return .failure(f)
+            }
         }
-        return ref
+        return .success(ref)
     }
 
     let kind: Kind
@@ -161,6 +165,8 @@ final class VoiceGate {
     private let openDB: Float
     private let closeDB: Float
     private let nearDB: Float
+    /// Speaker gate: his personal threshold (from his training).
+    let speakerThreshold: Float
 
     // Delay line: what goes out is the input from `lookAheadMs` ago.
     private var delay: [Float] = []
@@ -199,11 +205,13 @@ final class VoiceGate {
     private(set) var embeddingsRun = 0
     /// Every similarity computed, for the replay report.
     private(set) var similarities: [Float] = []
+    /// The newest similarity of the current stretch of speech (nil until the first match).
+    private var currentSimilarity: Float?
 
     /// nil if the gate can't work: the speaker gate needs the detector, the embedder and an
     /// embedding of his voice. The level gate works without the detector (level only).
     init?(kind: Kind, reference: Reference, detector: LiveSpeechDetector?, embedder: SpeakerEmbedder?) {
-        if kind == .speaker, detector == nil || embedder == nil || reference.embedding == nil { return nil }
+        if kind == .speaker, detector == nil || embedder == nil || reference.voice == nil { return nil }
         guard let rs = StreamResampler(from: Double(Self.rate), to: Double(LiveSpeechDetector.sampleRate)) else { return nil }
         self.kind = kind
         self.reference = reference
@@ -213,6 +221,7 @@ final class VoiceGate {
         openDB = reference.speechLevelDB - Self.levelWindowDB
         closeDB = openDB - Self.levelHysteresisDB
         nearDB = reference.speechLevelDB - Self.firstMomentsWindowDB
+        speakerThreshold = reference.voice?.threshold ?? 1
         ringSize = aheadFrames + holdFrames + leadFrames + 4
         speech = [Bool](repeating: false, count: ringSize)
         loud = speech
@@ -245,6 +254,7 @@ final class VoiceGate {
         runStart = 0
         verdict = .unknown
         lastEmbedFrame = Int.min / 2
+        currentSimilarity = nil
         outFrame = -1
         outTarget = false
         gain = 0
@@ -295,6 +305,25 @@ final class VoiceGate {
         return out
     }
 
+    /// What the gate is doing right now, for the panel's live readout.
+    struct LiveMatch: Equatable {
+        var usesVoiceMatch: Bool
+        /// Someone is talking (or was, within the hold).
+        var hearingSpeech: Bool
+        /// Newest voice match of the current stretch; nil before the first one.
+        var similarity: Float?
+        var threshold: Float
+        var open: Bool
+    }
+
+    /// Cheap (a few comparisons); safe to call after every block on the processing thread.
+    var liveMatch: LiveMatch {
+        let hearing = framesDone > 0 && framesDone - 1 - lastSpeechFrame <= holdFrames
+        return LiveMatch(usesVoiceMatch: kind == .speaker, hearingSpeech: hearing,
+                         similarity: hearing ? currentSimilarity : nil,
+                         threshold: speakerThreshold, open: lastBlockOpen)
+    }
+
     // MARK: Decisions
 
     private func slot(_ frame: Int) -> Int { ((frame % ringSize) + ringSize) % ringSize }
@@ -342,6 +371,7 @@ final class VoiceGate {
                 runStart = first
                 verdict = .unknown
                 lastEmbedFrame = Int.min / 2
+                currentSimilarity = nil
             }
             lastSpeechFrame = f
         }
@@ -379,7 +409,8 @@ final class VoiceGate {
         embeddingsRun += 1
         let sim = SpeakerEmbedder.cosine(e, ref)
         similarities.append(sim)
-        let now: Verdict = sim >= Self.speakerThreshold ? .him : .notHim
+        currentSimilarity = sim
+        let now: Verdict = sim >= speakerThreshold ? .him : .notHim
         guard now != verdict else { return }
         let was = verdict
         verdict = now

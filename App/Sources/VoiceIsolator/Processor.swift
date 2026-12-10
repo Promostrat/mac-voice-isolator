@@ -70,8 +70,8 @@ final class ModelCache {
     private var preloading = false
     /// A preload asked for while another was loading; runs when that one finishes.
     private var preloadAgain: (() -> Void)?
-    /// His voice as the gates see it, for the last training sample used (computing the
-    /// embedding of a 12 s sample takes ~0.7 s, too long for the start of every dictation).
+    /// His voice as the gates see it, for the last training sample used. The voice profile
+    /// itself is also cached on disk (`VoiceProfileStore`); building it takes seconds.
     private var reference: (key: [Float], value: VoiceGate.Reference)?
 
     /// The app's own plain threads, recorded at launch before any model loads.
@@ -169,23 +169,38 @@ final class ModelCache {
         lock.unlock()
     }
 
-    /// His voice as the gates see it, computed once per training sample.
-    func gateReference(sample: [Float], embedder: SpeakerEmbedder?) -> VoiceGate.Reference? {
+    /// His voice as the gates see it. Never builds a voice profile here (this runs on the
+    /// processing thread and in the preload): on a miss it starts a background check and
+    /// returns `.notReady`; `onReady` runs (on the build queue) once the check is done.
+    func gateReference(sample: [Float], speaker: Bool, models files: ModelFiles?,
+                       onReady: (() -> Void)?) -> Result<VoiceGate.Reference, VoiceProfile.Failure> {
         lock.lock()
-        if let r = reference, r.key == sample, r.value.embedding != nil || embedder == nil {
+        if let r = reference, r.key == sample, r.value.voice != nil || !speaker {
             lock.unlock()
-            return r.value
+            return .success(r.value)
         }
         lock.unlock()
         let started = Date()
-        let ref = VoiceGate.reference(sample48k: sample, embedder: embedder)
-        Diag.note("voice gate reference \(ref == nil ? "FAILED" : "ready") in \(Int(Date().timeIntervalSince(started) * 1000)) ms\(ref.map { String(format: ", training speech level %.1f dBFS", $0.speechLevelDB) } ?? "")")
-        if let ref {
+        let lookup: (() -> Result<VoiceProfile, VoiceProfile.Failure>)? = speaker
+            ? { VoiceProfileStore.known(for: sample) ?? .failure(.notReady) } : nil
+        let result = VoiceGate.reference(sample48k: sample, voiceProfile: lookup)
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        if case .failure(.notReady) = result {
+            Diag.note("voice gate waiting: the voice training check is running in the background")
+            VoiceProfileStore.ensure(sample: sample, speakerModel: files?.speaker, vadModel: files?.vad) { _ in onReady?() }
+            return result
+        }
+        switch result {
+        case let .success(ref):
+            let voice = ref.voice.map { String(format: ", speaker threshold %.2f (recognises you %@, median %.2f)", $0.threshold, $0.quality.rawValue, $0.matchMedian) } ?? ""
+            Diag.note("voice gate reference ready in \(ms) ms\(String(format: ", training speech level %.1f dBFS", ref.speechLevelDB))\(voice)")
             lock.lock()
             reference = (sample, ref)
             lock.unlock()
+        case let .failure(f):
+            Diag.note("voice gate reference FAILED in \(ms) ms: \(f.message)")
         }
-        return ref
+        return result
     }
 
     /// Loads the models the chosen setup needs in the background, if they aren't loaded
@@ -209,7 +224,6 @@ final class ModelCache {
                               gate: wantGate, speaker: wantSpeaker, voiceSample: voiceSample)
             }
         }
-        let haveSpeaker = models.speaker
         lock.unlock()
         guard start else { return }
         DispatchQueue.global(qos: .userInteractive).async { [self] in
@@ -219,7 +233,7 @@ final class ModelCache {
             if needVAD { loaded.vad = Self.loadSpeechDetector(files) }
             if needSpeaker { loaded.speaker = Self.loadSpeaker(files) }
             if needRef, let sample = voiceSample {
-                _ = gateReference(sample: sample, embedder: wantSpeaker ? (loaded.speaker ?? haveSpeaker) : nil)
+                _ = gateReference(sample: sample, speaker: wantSpeaker, models: files, onReady: nil)
             }
             checkin(loaded)
             lock.lock()
@@ -252,6 +266,8 @@ final class Processor {
         var voiceFilterDown = false
         /// Gate modes: share of this session's output the gate let through.
         var gateOpenFraction: Double?
+        /// Gate modes: what the gate is doing right now (panel readout); nil otherwise.
+        var voiceMatch: VoiceGate.LiveMatch?
     }
 
     private let io: UnsafeMutablePointer<vi_io>
@@ -264,6 +280,8 @@ final class Processor {
     private var optionsVersion = 0
     private var voiceSample: [Float]?    // 48 kHz
     private var voiceSampleVersion = 0
+    /// Bumped when a background voice training check finishes, so the gate is rebuilt.
+    private var profileReadyVersion = 0
     private var running = false
     private var thread: Thread?
     private let done = DispatchSemaphore(value: 0)
@@ -300,6 +318,13 @@ final class Processor {
         lock.lock()
         self.voiceSample = voiceSample
         voiceSampleVersion += 1
+        lock.unlock()
+    }
+
+    /// A background voice training check finished: rebuild the gate on the next pass.
+    private func voiceProfileReady() {
+        lock.lock()
+        profileReadyVersion += 1
         lock.unlock()
     }
 
@@ -383,6 +408,7 @@ final class Processor {
         var opts = ProcessingOptions()
         var seenOptions = -1
         var seenVoice = -1
+        var seenProfile = 0
         var voiceSampleSet = false   // VoxLock holds the current sample
 
         let readCapacity = 16384
@@ -419,11 +445,12 @@ final class Processor {
             let ov = optionsVersion
             let vs = voiceSample
             let vv = voiceSampleVersion
+            let pv = profileReadyVersion
             lock.unlock()
             if !keepGoing { break }
 
             // Apply option or voice changes. Models are loaded lazily, once.
-            if ov != seenOptions || vv != seenVoice {
+            if ov != seenOptions || vv != seenVoice || pv != seenProfile {
                 if o.chunkMs != opts.chunkMs || seenOptions == -1 {
                     applyPacing(chunkMs: o.chunkMs)
                 }
@@ -435,7 +462,7 @@ final class Processor {
                 if o.removeNoise != opts.removeNoise { held.noise?.reset() }
 
                 let isolating = o.enabled && o.onlyMyVoice
-                let rebuild = isolating && (stage == nil || vv != seenVoice || o.isolation != opts.isolation
+                let rebuild = isolating && (stage == nil || vv != seenVoice || pv != seenProfile || o.isolation != opts.isolation
                                             || !opts.enabled || !opts.onlyMyVoice)
                 if !isolating || rebuild {
                     tallyGate()
@@ -467,16 +494,22 @@ final class Processor {
                         let embedder = kind == .speaker ? held.speaker : nil
                         if kind == .speaker, held.vad == nil || held.speaker == nil {
                             isolationError = "The speech models could not be loaded, so other voices are NOT being removed. Reinstall the app."
-                        } else if let vs, let ref = cache.gateReference(sample: vs, embedder: embedder) {
-                            gate = VoiceGate(kind: kind, reference: ref, detector: held.vad, embedder: embedder)
-                            if gate == nil {
-                                isolationError = "The voice gate could not start, so other voices are NOT being removed."
-                            } else if held.vad == nil {
-                                // Still gating on level, but say so: the install is incomplete.
-                                isolationError = "The speech detector could not be loaded, so the level gate also lets loud noises through. Reinstall the app."
+                        } else if let vs {
+                            switch cache.gateReference(sample: vs, speaker: kind == .speaker, models: models,
+                                                       onReady: { [weak self] in self?.voiceProfileReady() }) {
+                            case let .success(ref):
+                                gate = VoiceGate(kind: kind, reference: ref, detector: held.vad, embedder: embedder)
+                                if gate == nil {
+                                    isolationError = "The voice gate could not start, so other voices are NOT being removed."
+                                } else if held.vad == nil {
+                                    // Still gating on level, but say so: the install is incomplete.
+                                    isolationError = "The speech detector could not be loaded, so the level gate also lets loud noises through. Reinstall the app."
+                                }
+                            case .failure(.notReady):
+                                isolationError = "Checking your voice training on this mic (a few seconds). Other voices are NOT being removed until it's done."
+                            case let .failure(f):
+                                isolationError = "Your voice training could not be used (\(f.message)) Other voices are NOT being removed."
                             }
-                        } else if vs != nil {
-                            isolationError = "Your voice sample could not be used, so other voices are NOT being removed. Retrain your voice."
                         }
                     }
                     if gate != nil || !mode.usesVoiceFilter || voice != nil {
@@ -490,6 +523,7 @@ final class Processor {
                 opts = o
                 seenOptions = ov
                 seenVoice = vv
+                seenProfile = pv
                 lock.lock()
                 stats.modelError = error ?? (isolating ? isolationError : nil)
                 stats.voiceFilterDown = isolating && stage == nil
@@ -573,6 +607,7 @@ final class Processor {
             stats.slowChunks = sessionSlow
             stats.firstAudioMs = firstAudioMs
             stats.gateOpenFraction = gOut > 0 ? Double(gOpen) / Double(gOut) : nil
+            stats.voiceMatch = opts.enabled && opts.onlyMyVoice ? gate?.liveMatch : nil
             lock.unlock()
         }
     }

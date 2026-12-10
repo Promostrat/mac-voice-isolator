@@ -45,14 +45,48 @@ enum ReplayEngine {
                     speakerMatch: ReplayModels.hasSpeaker)
     }
 
-    /// Cosine similarity at or above which a stretch of speech counts as Caleb's; the same
-    /// value the live speaker gate uses (one constant, in VoiceGate).
-    /// Checked on the synthetic bench (10 Dec 2026): his stretches scored 0.81 to 0.91, the
-    /// colleagues' -0.01 to 0.32 (the similar-sounding male voice 0.18 to 0.32); 0.45 sits in
-    /// the gap, nearer the colleagues because a real mic and room lower his own scores.
-    static let speakerThreshold: Float = VoiceGate.speakerThreshold
+    // The similarity at or above which a stretch counts as Caleb's is his personal threshold
+    // from his training (`VoiceProfile.personalThreshold`), the same one the live gate uses.
+
     /// Below this median similarity for his own segments, the report suggests retraining.
     static let weakTrainingSimilarity: Float = 0.55
+
+    /// When the voice match can't tell him from others, the per-setting numbers rest on
+    /// wrong labels, so the report says so and gives no "best setting". Either rule fires:
+    ///   - More than a third of the labelled stretches score within 0.10 of the threshold.
+    ///     A stretch's score moves by about that much between tries on real audio (his live
+    ///     stretches in the first real report spread 0.47 to 0.58), so these could fall
+    ///     either side; with a third of them in doubt the leaked and lost word counts can
+    ///     be off by that much.
+    ///   - Both groups exist and their medians are less than 0.25 apart. On the clean
+    ///     synthetic bench they were about 0.6 apart; the first real report had 0.19
+    ///     (you 0.54, others 0.35), where one of his sentences was split between the two.
+    static let borderlineBand: Float = 0.10
+    static let borderlineShareLimit = 1.0 / 3
+    static let minMedianGap: Float = 0.25
+
+    struct Separability: Equatable {
+        /// False when every labelled stretch went to one side (or none was labelled): then
+        /// how well voices are told apart can't be judged at all.
+        var judgeable: Bool = true
+        /// Judgeable and passes both rules.
+        var reliable: Bool
+        var borderline: Int
+        var labelled: Int
+        var gap: Float?       // median(you) - median(others), when both exist
+    }
+
+    /// The rule above, on the similarities of the labelled stretches.
+    static func separability(you: [Float], others: [Float], threshold: Float) -> Separability {
+        let all = you + others
+        let borderline = all.filter { abs($0 - threshold) < borderlineBand }.count
+        let gap: Float? = you.isEmpty || others.isEmpty ? nil : median(you) - median(others)
+        let tooMany = !all.isEmpty && Double(borderline) > Double(all.count) * borderlineShareLimit
+        let tooClose = gap.map { $0 < minMedianGap } ?? false
+        let judgeable = gap != nil
+        return Separability(judgeable: judgeable, reliable: judgeable && !tooMany && !tooClose,
+                            borderline: borderline, labelled: all.count, gap: gap)
+    }
 
     static let rate = 48000
     static let asrRate = 16000
@@ -145,6 +179,17 @@ private struct Job {
     var results: [ConfigResult] = []
     var asrDone = false
     var firstWordsCounted = 0   // his onsets with a first word recognised in the original
+    /// His voice profile for this mic (reference, quality, personal threshold), when built.
+    var profile: VoiceProfile?
+    var profileProblem: String?
+    /// Set when labels came from the voice match; nil otherwise.
+    var separability: ReplayEngine.Separability?
+    /// The two groups exist but overlap: strong warning, word columns marked.
+    var labelsUnreliable: Bool { separability.map { $0.judgeable && !$0.reliable } ?? false }
+    /// Only one group (or none): separation can't be judged; a softer note.
+    var labelsUnjudgeable: Bool { separability.map { !$0.judgeable } ?? false }
+    /// No "best setting" when the labels are unreliable or can't be judged.
+    var noAdvice: Bool { labelsUnreliable || labelsUnjudgeable }
     var timings: [(String, Double)] = []
 
     init(input: ReplayInput, progress: @escaping (Double, String) -> Void, isCancelled: @escaping () -> Bool) {
@@ -280,7 +325,6 @@ private struct Job {
         let minSamples = Int(0.6 * Double(rate))
         let ratio = rate / ReplayEngine.asrRate
         var embedder: SpeakerEmbedder?
-        var reference: [Float]?
         if status.speakerMatch {
             embedder = SpeakerEmbedder(model: ReplayModels.speaker, threads: ReplayEngine.modelThreads)
             if embedder == nil {
@@ -290,17 +334,21 @@ private struct Job {
         }
         if let embedder {
             if let sample = input.voiceSample48k, !sample.isEmpty {
-                let s16 = Self.downsample(sample, to: ReplayEngine.asrRate)
-                reference = embedder.embedding(s16[...])
-                if reference == nil {
-                    warnings.append("Your voice training for this mic was too short to match against, so voices were told apart by loudness instead. Retrain your voice in Settings.")
+                switch VoiceProfileStore.loadOrBuild(sample: sample, embedder: embedder,
+                                                     vadModel: status.speechDetector ? ReplayModels.vad : nil) {
+                case let .success(p):
+                    profile = p
+                case let .failure(f):
+                    profileProblem = f.message
+                    warnings.append("Your voice training for this mic couldn't be used for voice matching: \(f.message) Voices were told apart by loudness instead.")
                 }
             } else {
                 warnings.append("There is no voice training for this mic, so voices were told apart by loudness instead, and the voice filter could not run. Train your voice in Settings, then create another report.")
             }
         }
 
-        if let embedder, let reference {
+        if let embedder, let profile {
+            let reference = profile.embedding
             labelMethod = "voice match"
             for i in segments.indices where segments[i].range.count >= minSamples {
                 if i % 4 == 0, isCancelled() { return false }
@@ -310,9 +358,14 @@ private struct Job {
                 guard let e = embedder.embedding(raw16[lo..<hi]) else { continue }
                 let sim = SpeakerEmbedder.cosine(e, reference)
                 segments[i].similarity = sim
-                segments[i].who = sim >= ReplayEngine.speakerThreshold ? .you : .others
+                segments[i].who = sim >= profile.threshold ? .you : .others
             }
-            notes.append(String(format: "Voices told apart by voice match (WeSpeaker embeddings, cosine similarity to your training sample; %.2f or more = you). Stretches shorter than 0.6 s are not labelled.", ReplayEngine.speakerThreshold))
+            notes.append(String(format: "Voices told apart by voice match (WeSpeaker embeddings, cosine similarity to your voice reference; %.2f or more = you, your personal threshold). Your reference is the average of %d overlapping 1.5 s windows of your training's speech; the threshold is the 10th percentile of your own 1 s training windows (each matched against the windows that don't overlap it) minus %.2f, kept between %.2f and %.2f. Stretches shorter than 0.6 s are not labelled.", profile.threshold, profile.referenceWindows, VoiceProfile.thresholdMargin, VoiceProfile.thresholdFloor, VoiceProfile.thresholdCeiling))
+            let sep = ReplayEngine.separability(you: segments.filter { $0.who == .you }.compactMap(\.similarity),
+                                                others: segments.filter { $0.who == .others }.compactMap(\.similarity),
+                                                threshold: profile.threshold)
+            separability = sep
+            notes.append(String(format: "Telling you apart: %d of %d labelled stretches scored within %.2f of the threshold%@. The labels count as unreliable when more than a third are that close, or when the two medians are less than %.2f apart.", sep.borderline, sep.labelled, ReplayEngine.borderlineBand, sep.gap.map { String(format: "; your median is %.2f above others'", $0) } ?? "", ReplayEngine.minMedianGap))
         } else {
             labelMethod = "loudness"
             // Without a voice match: Caleb is nearest the mic, so stretches within 10 dB
@@ -393,7 +446,12 @@ private struct Job {
                 let detector = ReplayModels.hasVAD ? LiveSpeechDetector(model: ReplayModels.vad) : nil
                 let embedder = kind == .speaker && ReplayModels.hasSpeaker
                     ? SpeakerEmbedder(model: ReplayModels.speaker, threads: ReplayEngine.modelThreads) : nil
-                if let ref = VoiceGate.reference(sample48k: sample, embedder: embedder) {
+                // Off the live path, so it may build the profile (normally already cached by
+                // the labelling step).
+                let profile: (() -> Result<VoiceProfile, VoiceProfile.Failure>)? = embedder.map { e in
+                    { VoiceProfileStore.loadOrBuild(sample: sample, embedder: e, vadModel: ReplayModels.hasVAD ? ReplayModels.vad : nil) }
+                }
+                if case let .success(ref) = VoiceGate.reference(sample48k: sample, voiceProfile: profile) {
                     gate = VoiceGate(kind: kind, reference: ref, detector: detector, embedder: embedder)
                 }
                 if gate == nil {
@@ -708,12 +766,34 @@ private struct Job {
         - **Mic:** \(input.micName)
         - **Audio replayed:** \(Self.clock(seconds)) of your most recent dictation
         - **Your settings:** \(Self.describe(input.current)), output gain \(Self.signed(input.current.outputGainDB)) dB, voice training for this mic: \((input.voiceSample48k ?? []).isEmpty ? "none" : "yes")
-
+        \(voiceMatchLine())
         """
+    }
+
+    /// The threshold used and the training quality score, always printed.
+    func voiceMatchLine() -> String {
+        if let p = profile {
+            return String(format: "- **Voice match:** counts as you from %.2f (your personal threshold, from your training). Your training recognises you: %@ (median %.2f, lowest tenth %.2f, over %d checks of %.0f s of speech)%@.%@\n",
+                          p.threshold, p.quality.rawValue, p.matchMedian, p.matchLow, p.checkWindows, p.speechSeconds,
+                          p.quality == .poor ? ", retrain recommended" : "",
+                          p.levelAdvice.map { " Training level: " + $0 } ?? "")
+        }
+        if let problem = profileProblem {
+            return "- **Voice match:** not used: \(problem)\n"
+        }
+        return "- **Voice match:** not used (\((input.voiceSample48k ?? []).isEmpty ? "no voice training for this mic" : "the voice matcher model is missing")).\n"
     }
 
     func markdown() -> String {
         var md = header()
+        if labelsUnjudgeable, let sep = separability {
+            md += sep.labelled == 0
+                ? "\n> **Note: no stretch of speech was long enough to tell who was speaking, so the app can't judge how well it tells your voice from others here.** No setting is recommended from this recording.\n"
+                : "\n> **Note: every labelled stretch was taken to be \(segments.contains { $0.who == .you } ? "you" : "others"), so the app can't judge how well it tells your voice from others here.** The measurements below still stand, but no setting is recommended from this recording. A recording with both you and colleagues talking gives a fuller report.\n"
+        }
+        if labelsUnreliable {
+            md += "\n> **Warning: the app couldn't reliably tell your voice from others in this recording, so the per-setting numbers below may be wrong.** No setting is recommended from it. Columns marked \"unreliable\" depend directly on which stretches are yours. This happens when the voice training is weak or quiet, or when people talk over each other. If your training below is rated fair or poor, or too quiet, retrain it (Settings, with the mic gain set so your speech peaks in the marked zone on the meter), then create another report.\n"
+        }
         if !warnings.isEmpty {
             md += "\n> **Warning: parts of this report were skipped or simplified.**\n"
             for w in warnings { md += "> - \(w)\n" }
@@ -725,7 +805,8 @@ private struct Job {
         md += "Speech found: \(Self.clock(you.reduce(0) { $0 + $1.seconds })) of you in \(you.count) stretches, \(Self.clock(others.reduce(0) { $0 + $1.seconds })) of others in \(others.count) stretches (told apart by \(labelMethod)).\n\n"
         let rawOthersWords = asrDone ? segments.indices.filter { segments[$0].who == .others }.reduce(0) { $0 + rawWords[$1].count } : 0
         let rawYouWords = asrDone ? segments.indices.filter { segments[$0].who == .you }.reduce(0) { $0 + rawWords[$1].count } : 0
-        md += "| Setting | Leaked words | Your first words lost | Others removed (typical / overall) | Others stretches cut 20 dB+ | Your level | Your onset (median / worst) | Your tail (median / worst) | Your words lost | Gate open | CPU (one core = 100%) |\n"
+        let shaky = labelsUnreliable ? " (unreliable)" : ""
+        md += "| Setting | Leaked words\(shaky) | Your first words lost\(shaky) | Others removed (typical / overall) | Others stretches cut 20 dB+ | Your level | Your onset (median / worst) | Your tail (median / worst) | Your words lost\(shaky) | Gate open | CPU (one core = 100%) |\n"
         md += "|---|---|---|---|---|---|---|---|---|---|---|\n"
         for r in results {
             let name = r.config.name + " (" + Self.describe(r.config.settings) + ")" + (r.problem != nil ? " ⚠️" : "")
@@ -749,7 +830,7 @@ private struct Job {
         if !sims.isEmpty {
             let ys = you.compactMap(\.similarity), os = others.compactMap(\.similarity)
             md += "- Voice match similarity: you \(Self.spread(ys)); others \(Self.spread(os)). Distribution (all labelled stretches):\n"
-            md += "\n```\n" + Self.histogram(sims) + "```\n\n"
+            md += "\n```\n" + Self.histogram(sims, threshold: profile?.threshold) + "```\n\n"
         }
         for r in results {
             let restarts = r.voiceRestarts.map { ", voice filter restarted \($0) times by the gate" } ?? ""
@@ -808,16 +889,27 @@ private struct Job {
         // Gap between him and others.
         if !you.isEmpty, !others.isEmpty {
             let gap = median(you.map { Self.level(input.raw48k, [$0.range]) }) - median(others.map { Self.level(input.raw48k, [$0.range]) })
-            list.append(String(format: "Before any processing, you are %.0f dB louder than others at the mic (median). %@", gap,
+            list.append(String(format: "%@efore any processing, you are %.0f dB louder than others at the mic (median). %@",
+                               labelsUnreliable ? "If the voice labels are right (they may not be, see the warning), b" : "B", gap,
                                gap < 10 ? "That's a small gap, so the models have to work hard." : "That's a healthy gap."))
         }
 
-        // Best configuration.
-        if let best = bestConfig() {
+        // Best configuration: only when the labels can be trusted.
+        if labelsUnreliable {
+            list.append("No best setting is suggested: the app couldn't reliably tell your voice from others in this recording (see the warning at the top), so the comparison could point the wrong way.")
+        } else if labelsUnjudgeable {
+            list.append("No best setting is suggested: this recording didn't give both your voice and others' to compare (see the note at the top).")
+        } else if let best = bestConfig() {
             list.append("Best setting here: **\(best.config.name)** (\(Self.describe(best.config.settings))). \(reason(for: best))")
         }
 
-        // Training quality.
+        // Training quality: the training itself, then how it matched here.
+        if let p = profile {
+            var line = "Your voice training: \(p.qualityLine.lowercased())."
+            if p.quality == .poor { line += " Retrain recommended: sit and speak as you do when dictating, with nobody else talking." }
+            if let level = p.levelAdvice { line += " Training level: " + level }
+            list.append(line)
+        }
         let ys = you.compactMap(\.similarity)
         if !ys.isEmpty {
             let m = median(ys)
@@ -829,7 +921,7 @@ private struct Job {
         }
 
         // Hardware options: only ever "try it".
-        if let current = results.first, let removed = current.othersRemovedDB, removed < 20 || (current.leakedWords ?? 0) > 0 {
+        if !labelsUnreliable, let current = results.first, let removed = current.othersRemovedDB, removed < 20 || (current.leakedWords ?? 0) > 0 {
             list.append("Colleagues still come through with your settings. It may be worth trying your headset's own noise cancelling, or macOS Mic Mode \"Voice Isolation\" (Control Centre while dictating), then running another report to compare.")
         }
         return list
@@ -892,12 +984,12 @@ private struct Job {
         let s = v.sorted()
         return String(format: "min %.2f, median %.2f, max %.2f (%d)", s.first!, median(s), s.last!, s.count)
     }
-    static func histogram(_ v: [Float]) -> String {
+    static func histogram(_ v: [Float], threshold: Float?) -> String {
         var out = ""
         var lo: Float = -0.2
         while lo < 1 {
             let n = v.filter { $0 >= lo && $0 < lo + 0.1 }.count
-            let marker = lo < ReplayEngine.speakerThreshold && ReplayEngine.speakerThreshold < lo + 0.1 ? "  <- threshold" : ""
+            let marker = threshold.map { lo <= $0 && $0 < lo + 0.1 } == true ? "  <- threshold" : ""
             out += String(format: "%5.1f to %4.1f  %@%@\n", lo, lo + 0.1, String(repeating: "#", count: n), marker)
             lo += 0.1
         }
