@@ -4,6 +4,47 @@ Upstream: https://github.com/ilirhushi/mac-voice-isolator (remote `upstream`, fe
 Baseline: tag `baseline-upstream-v1.1.0` (upstream `18fa327`). Fork version lives in `VERSION`.
 The driver is unchanged from upstream; every change below is in the app or the scripts.
 
+## 1.2.0 (10 Dec 2026): replay report and voice gates
+
+- **Replay report** (Settings): collects the newest 2 minutes of raw dictation audio on disk
+  (`.rc.dat`, owner-only); at 2:00 "Create replay report..." saves a folder with `report.md`
+  (comparison of modes, advice, diagnostics) and `raw-audio.wav`. Spec: `replay-report-spec.md`.
+  Optional Parakeet transcription via `scripts/fetch-replay-models.sh`.
+- **Default isolation is the Speaker gate** (controller ruling, 10 Dec 2026, on the synthetic
+  replay: 0 colleague words leaked vs 72, speech untouched, ~20% of a core while talking).
+- **Phantom listener fix:** the driver's listener count could go stale and keep processing
+  running for hours; the app now trusts macOS's list of processes reading the virtual mic
+  (macOS 14+), logs disagreements, and re-checks 0.3 s and 1 s after each change.
+- **Plain icon:** always the waveform circle, red when something needs attention.
+- Menu panel height follows its content again (upstream's fix, lost when Settings moved).
+
+- **"Only my voice" has four ways to work** (new setting "isolation", picked in the menu panel
+  under the toggle, one plain caption each; default Speaker gate):
+  Voice filter (VoxLock, as before) · Level gate · Speaker gate · Speaker gate + voice filter.
+- **Voice gates** (`VoiceGate.swift`, one implementation used live and by the replay report):
+  300 ms look-ahead so the gate is open before the first word, 400 ms hold after speech,
+  10 ms fades. Level gate: 200 ms level within 6 dB of his trained speech level (the brief's
+  12 dB let colleagues 15 dB quieter through on the bench) and the Silero speech detector.
+  Speaker gate: speech detector plus a WeSpeaker voice match of the last 1 s every 250 ms,
+  only while speech is heard; the first 0.5 s of fresh speech is let through if it's within
+  12 dB of his level, then the first voice match corrects it. Speaker gate + voice filter runs
+  VoxLock only while the gate is open, restarted fresh at each opening.
+- Silero VAD and WeSpeaker ResNet34 now ship in the app (`fetch-deps.sh`, checked by
+  `build.sh`); the replay report uses the bundled copies, Parakeet stays an optional download.
+- **Launch race fixed:** the processing thread waits for a preload in flight instead of loading
+  VoxLock a second time. Only the models the chosen mode needs are preloaded; his voice
+  reference for the gates is computed once per training sample (~1 s) and kept.
+- Replay report: configurations are now current settings, isolation off, Level gate, Speaker
+  gate, Speaker gate + voice filter (and Voice filter if not current); the 80 ms and
+  noise-toggled runs are gone. New columns: first words lost after a pause, gate open time,
+  measured CPU per config.
+- Session summary line includes the mode and, for gates, the share of time the gate was open.
+- Measured on the synthetic bench (M1 Pro, busy Mac): in silence every gate mode costs about 1%
+  of one core (the voice filter 300%); over a talking scene the level gate costs 1%, the speaker
+  gate 20%, speaker gate + voice filter 170 to 180%, the voice filter 240 to 310%. All gate modes let
+  0 of 168 colleague words through, where the voice filter let 72 through; every mode kept all 10
+  sentence-opening words.
+
 ## 1.1.2 (10 Dec 2026)
 
 - **Voice training per microphone** (Caleb's design). Each mic keeps its own recording; switching to

@@ -24,6 +24,10 @@ cp "$BIN" "$APP/Contents/MacOS/VoiceIsolator"
 cp App/Resources/Info.plist "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(tr -d '[:space:]' < VERSION)" "$APP/Contents/Info.plist"
 cp -R App/Vendor/models/ "$APP/Contents/Resources/Models/"
+# The voice gates need these two small models; fail loudly rather than ship without them.
+for m in silero_vad.onnx speaker.onnx; do
+  [[ -f "$APP/Contents/Resources/Models/$m" ]] || { echo "Missing bundled model $m (run scripts/fetch-deps.sh)"; exit 1; }
+done
 [[ -f App/Resources/AppIcon.icns ]] && cp App/Resources/AppIcon.icns "$APP/Contents/Resources/"
 
 # Signing identity: ad-hoc by default (as upstream). Put a certificate's SHA-1

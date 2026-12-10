@@ -5,7 +5,8 @@ import Foundation
 struct ProcessingOptions: Equatable {
     var enabled = true          // false = plain pass-through
     var removeNoise = true      // DPDFNet
-    var onlyMyVoice = false     // VoxLock, needs a voice sample
+    var onlyMyVoice = false     // needs a voice sample
+    var isolation = IsolationMode.voiceFilter   // how "Only my voice" works
     var chunkMs = 40
     var outputGainDB: Float = 0
 }
@@ -15,14 +16,26 @@ struct ModelFiles {
     let noise: URL
     let voxEnroll: URL
     let voxChunk: URL
+    /// Voice gate models (Silero VAD, WeSpeaker): nil when missing from the bundle. Only the
+    /// gate modes need them, so the other modes still work without them.
+    var vad: URL? = nil
+    var speaker: URL? = nil
+
+    var hasGateModels: Bool { vad != nil && speaker != nil }
 
     static func inBundle() -> ModelFiles? {
         guard let base = Bundle.main.resourceURL?.appendingPathComponent("Models") else { return nil }
+        let fm = FileManager.default
+        func optional(_ name: String) -> URL? {
+            let u = base.appendingPathComponent(name)
+            return fm.fileExists(atPath: u.path) ? u : nil
+        }
         let files = ModelFiles(
             noise: base.appendingPathComponent("dpdfnet2_48khz_hr.onnx"),
             voxEnroll: base.appendingPathComponent("voxlock/enroll.onnx"),
-            voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"))
-        let fm = FileManager.default
+            voxChunk: base.appendingPathComponent("voxlock/chunk_int8.onnx"),
+            vad: optional("silero_vad.onnx"),
+            speaker: optional("speaker.onnx"))
         guard fm.fileExists(atPath: files.noise.path),
               fm.fileExists(atPath: files.voxEnroll.path),
               fm.fileExists(atPath: files.voxChunk.path)
@@ -40,11 +53,26 @@ final class ModelCache {
     /// VoxLock needs several threads to run in real time: on an M1 Pro, one
     /// thread takes 140% of real time at 40 ms, four take about 60%.
     static let voiceThreads = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+    /// The gate models are small: one thread each, on the processing thread itself.
+    static let gateThreads = 1
 
-    private let lock = NSLock()
-    private var noise: StreamingDenoiser?
-    private var voice: StreamingDenoiser?
+    /// The loaded models a Processor takes while it runs.
+    struct Models {
+        var noise: StreamingDenoiser?
+        var voice: StreamingDenoiser?
+        var vad: LiveSpeechDetector?
+        var speaker: SpeakerEmbedder?
+    }
+
+    /// Guards everything below; also signals the end of a preload.
+    private let lock = NSCondition()
+    private var models = Models()
     private var preloading = false
+    /// A preload asked for while another was loading; runs when that one finishes.
+    private var preloadAgain: (() -> Void)?
+    /// His voice as the gates see it, for the last training sample used (computing the
+    /// embedding of a 12 s sample takes ~0.7 s, too long for the start of every dictation).
+    private var reference: (key: [Float], value: VoiceGate.Reference)?
 
     /// The app's own plain threads, recorded at launch before any model loads.
     /// Threads that appear later at normal priority are ONNX Runtime workers
@@ -75,7 +103,7 @@ final class ModelCache {
         return String(cString: buf)
     }
 
-    static func makeBoosted(_ name: String, _ make: () -> StreamingDenoiser?) -> StreamingDenoiser? {
+    static func makeBoosted<T>(_ name: String, _ make: () -> T?) -> T? {
         let started = Date()
         let model = make()
         let raised = raiseWorkerThreads()
@@ -83,60 +111,131 @@ final class ModelCache {
         return model
     }
 
+    static func loadVoice(_ m: ModelFiles) -> StreamingDenoiser? {
+        makeBoosted("voice") {
+            StreamingDenoiser.voiceIsolator(enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: voiceThreads)
+        }
+    }
+
+    static func loadNoise(_ m: ModelFiles) -> StreamingDenoiser? {
+        makeBoosted("noise") { StreamingDenoiser.noiseSuppressor(model: m.noise) }
+    }
+
+    static func loadSpeechDetector(_ m: ModelFiles) -> LiveSpeechDetector? {
+        guard let url = m.vad else { return nil }
+        return makeBoosted("speech detector") { LiveSpeechDetector(model: url) }
+    }
+
+    static func loadSpeaker(_ m: ModelFiles) -> SpeakerEmbedder? {
+        guard let url = m.speaker else { return nil }
+        return makeBoosted("voice matcher") { SpeakerEmbedder(model: url, threads: gateThreads) }
+    }
+
     /// Frees the loaded models (the app calls this after an hour unused).
     func purge() {
         lock.lock()
-        let had = noise != nil || voice != nil
-        noise = nil
-        voice = nil
+        let had = models.noise != nil || models.voice != nil || models.vad != nil || models.speaker != nil
+        models = Models()
+        reference = nil
         lock.unlock()
         if had { Diag.note("models unloaded after 1 h unused") }
     }
 
-    func checkout() -> (noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
+    /// Takes the loaded models. If a preload is still loading, waits for it (up to 10 s)
+    /// rather than loading the same model a second time alongside it.
+    func checkout() -> Models {
         lock.lock()
         defer { lock.unlock() }
-        let taken = (noise, voice)
-        noise = nil
-        voice = nil
+        if preloading {
+            let started = Date()
+            let deadline = started.addingTimeInterval(10)
+            while preloading, lock.wait(until: deadline) {}
+            Diag.note("waited \(Int(Date().timeIntervalSince(started) * 1000)) ms for models loading at launch")
+        }
+        let taken = models
+        models = Models()
         return taken
     }
 
-    func checkin(noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
-        noise?.reset()
-        voice?.reset()
+    func checkin(_ m: Models) {
+        m.noise?.reset()
+        m.voice?.reset()
+        m.vad?.reset()
         lock.lock()
-        if self.noise == nil { self.noise = noise }
-        if self.voice == nil { self.voice = voice }
+        if models.noise == nil { models.noise = m.noise }
+        if models.voice == nil { models.voice = m.voice }
+        if models.vad == nil { models.vad = m.vad }
+        if models.speaker == nil { models.speaker = m.speaker }
         lock.unlock()
     }
 
-    /// Loads the wanted models in the background if they aren't loaded yet.
-    func preload(models: ModelFiles?, noise wantNoise: Bool, voice wantVoice: Bool) {
-        guard let models, wantNoise || wantVoice else { return }
+    /// His voice as the gates see it, computed once per training sample.
+    func gateReference(sample: [Float], embedder: SpeakerEmbedder?) -> VoiceGate.Reference? {
         lock.lock()
-        let needNoise = wantNoise && noise == nil
-        let needVoice = wantVoice && voice == nil
-        let start = (needNoise || needVoice) && !preloading
+        if let r = reference, r.key == sample, r.value.embedding != nil || embedder == nil {
+            lock.unlock()
+            return r.value
+        }
+        lock.unlock()
+        let started = Date()
+        let ref = VoiceGate.reference(sample48k: sample, embedder: embedder)
+        Diag.note("voice gate reference \(ref == nil ? "FAILED" : "ready") in \(Int(Date().timeIntervalSince(started) * 1000)) ms\(ref.map { String(format: ", training speech level %.1f dBFS", $0.speechLevelDB) } ?? "")")
+        if let ref {
+            lock.lock()
+            reference = (sample, ref)
+            lock.unlock()
+        }
+        return ref
+    }
+
+    /// Loads the models the chosen setup needs in the background, if they aren't loaded
+    /// yet; with `voiceSample`, also prepares the gates' view of his voice.
+    func preload(models files: ModelFiles?, noise wantNoise: Bool, voice wantVoice: Bool,
+                 gate wantGate: Bool, speaker wantSpeaker: Bool, voiceSample: [Float]?) {
+        guard let files, wantNoise || wantVoice || wantGate else { return }
+        lock.lock()
+        let needNoise = wantNoise && models.noise == nil
+        let needVoice = wantVoice && models.voice == nil
+        let needVAD = wantGate && models.vad == nil
+        let needSpeaker = wantGate && wantSpeaker && models.speaker == nil
+        let needRef = wantGate && voiceSample != nil && reference?.key != voiceSample
+        let needed = needNoise || needVoice || needVAD || needSpeaker || needRef
+        let start = needed && !preloading
         if start { preloading = true }
+        if needed, !start {
+            // Ask again once the current preload is done (it may already cover this).
+            preloadAgain = { [weak self] in
+                self?.preload(models: files, noise: wantNoise, voice: wantVoice,
+                              gate: wantGate, speaker: wantSpeaker, voiceSample: voiceSample)
+            }
+        }
+        let haveSpeaker = models.speaker
         lock.unlock()
         guard start else { return }
         DispatchQueue.global(qos: .userInteractive).async { [self] in
-            let n = needNoise ? Self.makeBoosted("noise") { StreamingDenoiser.noiseSuppressor(model: models.noise) } : nil
-            let v = needVoice ? Self.makeBoosted("voice") {
-                StreamingDenoiser.voiceIsolator(
-                    enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: Self.voiceThreads)
-            } : nil
-            checkin(noise: n, voice: v)
+            var loaded = Models()
+            if needNoise { loaded.noise = Self.loadNoise(files) }
+            if needVoice { loaded.voice = Self.loadVoice(files) }
+            if needVAD { loaded.vad = Self.loadSpeechDetector(files) }
+            if needSpeaker { loaded.speaker = Self.loadSpeaker(files) }
+            if needRef, let sample = voiceSample {
+                _ = gateReference(sample: sample, embedder: wantSpeaker ? (loaded.speaker ?? haveSpeaker) : nil)
+            }
+            checkin(loaded)
             lock.lock()
             preloading = false
+            let again = preloadAgain
+            preloadAgain = nil
+            lock.broadcast()
             lock.unlock()
+            again?()
         }
     }
 }
 
 /// Runs the AI models on a dedicated thread between the two realtime callbacks:
-/// mic ring (device rate) -> 48 kHz -> [DPDFNet] -> [VoxLock -> 48 kHz] -> out ring.
+/// mic ring (device rate) -> 48 kHz -> [DPDFNet] -> ["Only my voice": VoxLock and/or a
+/// voice gate, see IsolationStage] -> out ring.
 final class Processor {
     static let rate = 48000
 
@@ -149,8 +248,10 @@ final class Processor {
         var slowChunks = 0           // chunks that took longer than real time
         var firstAudioMs: Int?       // start of processing to first audio out
         var modelError: String?
-        /// Set while the voice filter is switched on but not filtering.
+        /// Set while "Only my voice" is switched on but not working (any mode).
         var voiceFilterDown = false
+        /// Gate modes: share of this session's output the gate let through.
+        var gateOpenFraction: Double?
     }
 
     private let io: UnsafeMutablePointer<vi_io>
@@ -271,21 +372,18 @@ final class Processor {
 
         let inResampler: StreamResampler? =
             inputRate == Double(Self.rate) ? nil : StreamResampler(from: inputRate, to: Double(Self.rate))
-        var upsampler: StreamResampler?
 
-        let cached = cache.checkout()
-        var noise: StreamingDenoiser? = cached.noise
-        var voice: StreamingDenoiser? = cached.voice
-        defer { cache.checkin(noise: noise, voice: voice) }
-        var voiceReady = false
-        var voiceError: String?
-        if let v = voice {
-            upsampler = StreamResampler(from: Double(v.modelSampleRate), to: Double(Self.rate))
-        }
+        var held = cache.checkout()
+        defer { cache.checkin(held) }
+        // "Only my voice" processing for the current mode, rebuilt when the mode, the
+        // models or the voice sample change. nil while it can't work (see isolationError).
+        var stage: IsolationStage?
+        var isolationError: String?
 
         var opts = ProcessingOptions()
         var seenOptions = -1
         var seenVoice = -1
+        var voiceSampleSet = false   // VoxLock holds the current sample
 
         let readCapacity = 16384
         var readBuffer = [Float](repeating: 0, count: readCapacity)
@@ -296,6 +394,14 @@ final class Processor {
         var sessionLoadSum = 0.0, sessionMaxLoad = 0.0
         var firstAudioMs: Int?
         var chunksDone = 0
+        // Gate share of time open, over the whole session (across mode changes).
+        var gateOut = 0, gateOpen = 0
+        func tallyGate() {
+            if let g = stage?.gate {
+                gateOut += g.samplesOut
+                gateOpen += g.samplesOpen
+            }
+        }
         // Raw tap for the replay report: the newest 2 minutes of this session,
         // handed over when the thread stops (before stop() returns).
         var rawTap = RawRing(capacity: RawCaptureStore.maxSamples)
@@ -322,49 +428,71 @@ final class Processor {
                     applyPacing(chunkMs: o.chunkMs)
                 }
                 var error: String?
-                if o.enabled, o.removeNoise, noise == nil {
-                    if let m = models, let d = ModelCache.makeBoosted("noise", { StreamingDenoiser.noiseSuppressor(model: m.noise) }) {
-                        noise = d
-                    } else {
-                        error = "Noise model could not be loaded."
-                    }
+                if o.enabled, o.removeNoise, held.noise == nil, let m = models {
+                    held.noise = ModelCache.loadNoise(m)
+                    if held.noise == nil { error = "Noise model could not be loaded." }
                 }
-                if o.enabled, o.onlyMyVoice, voice == nil {
-                    if let m = models,
-                       let d = ModelCache.makeBoosted("voice", {
-                           StreamingDenoiser.voiceIsolator(
-                               enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: ModelCache.voiceThreads)
-                       }) {
-                        voice = d
-                        upsampler = StreamResampler(from: Double(d.modelSampleRate), to: Double(Self.rate))
-                        seenVoice = -1 // force sample upload below
-                    } else {
-                        voiceError = "The voice model could not be loaded, so other voices are NOT being removed."
-                    }
+                if o.removeNoise != opts.removeNoise { held.noise?.reset() }
+
+                let isolating = o.enabled && o.onlyMyVoice
+                let rebuild = isolating && (stage == nil || vv != seenVoice || o.isolation != opts.isolation
+                                            || !opts.enabled || !opts.onlyMyVoice)
+                if !isolating || rebuild {
+                    tallyGate()
+                    stage = nil
+                    isolationError = nil
                 }
-                if vv != seenVoice, let v = voice {
-                    if let vs, v.setVoiceSample(vs, sampleRate: Self.rate) {
-                        voiceReady = true
-                        voiceError = nil
-                    } else {
-                        voiceReady = false
-                        if vs != nil {
-                            voiceError = "Your voice sample could not be loaded, so other voices are NOT being removed. Retrain your voice."
+                if vv != seenVoice { voiceSampleSet = false }
+                if rebuild {
+                    let mode = o.isolation
+                    var voice: StreamingDenoiser?
+                    if mode.usesVoiceFilter {
+                        if held.voice == nil, let m = models { held.voice = ModelCache.loadVoice(m) }
+                        if let v = held.voice {
+                            if !voiceSampleSet, let vs { voiceSampleSet = v.setVoiceSample(vs, sampleRate: Self.rate) }
+                            if voiceSampleSet {
+                                v.reset()
+                                voice = v
+                            } else if vs != nil {
+                                isolationError = "Your voice sample could not be loaded, so other voices are NOT being removed. Retrain your voice."
+                            }
+                        } else {
+                            isolationError = "The voice model could not be loaded, so other voices are NOT being removed."
                         }
                     }
-                    upsampler?.reset()
-                }
-                if o.removeNoise != opts.removeNoise { noise?.reset() }
-                if o.onlyMyVoice != opts.onlyMyVoice, voiceReady {
-                    voice?.reset()
-                    upsampler?.reset()
+                    var gate: VoiceGate?
+                    if let kind = mode.gateKind, isolationError == nil {
+                        if held.vad == nil, let m = models { held.vad = ModelCache.loadSpeechDetector(m) }
+                        if kind == .speaker, held.speaker == nil, let m = models { held.speaker = ModelCache.loadSpeaker(m) }
+                        let embedder = kind == .speaker ? held.speaker : nil
+                        if kind == .speaker, held.vad == nil || held.speaker == nil {
+                            isolationError = "The speech models could not be loaded, so other voices are NOT being removed. Reinstall the app."
+                        } else if let vs, let ref = cache.gateReference(sample: vs, embedder: embedder) {
+                            gate = VoiceGate(kind: kind, reference: ref, detector: held.vad, embedder: embedder)
+                            if gate == nil {
+                                isolationError = "The voice gate could not start, so other voices are NOT being removed."
+                            } else if held.vad == nil {
+                                // Still gating on level, but say so: the install is incomplete.
+                                isolationError = "The speech detector could not be loaded, so the level gate also lets loud noises through. Reinstall the app."
+                            }
+                        } else if vs != nil {
+                            isolationError = "Your voice sample could not be used, so other voices are NOT being removed. Retrain your voice."
+                        }
+                    }
+                    if gate != nil || !mode.usesVoiceFilter || voice != nil {
+                        stage = IsolationStage(mode: mode, gate: gate, voice: voice)
+                    }
+                    if stage == nil, isolationError == nil, vs != nil {
+                        isolationError = "\"Only my voice\" could not start, so other voices are NOT being removed."
+                    }
+                    Diag.note("only my voice: \(mode.title) \(stage == nil ? "NOT running" : "ready")")
                 }
                 opts = o
                 seenOptions = ov
                 seenVoice = vv
                 lock.lock()
-                stats.modelError = error ?? (o.enabled && o.onlyMyVoice ? voiceError : nil)
-                stats.voiceFilterDown = o.enabled && o.onlyMyVoice && !voiceReady
+                stats.modelError = error ?? (isolating ? isolationError : nil)
+                stats.voiceFilterDown = isolating && stage == nil
                 lock.unlock()
             }
 
@@ -395,13 +523,13 @@ final class Processor {
                 var out = block
 
                 if opts.enabled {
-                    if opts.removeNoise, let noise {
+                    if opts.removeNoise, let noise = held.noise {
                         out = noise.process(out, sampleRate: Self.rate)
                     }
+                    // Training audio is taken before any gate or filter.
                     feedCapture(out)
-                    if opts.onlyMyVoice, voiceReady, let voice, let upsampler, !out.isEmpty {
-                        let isolated = voice.process(out, sampleRate: Self.rate)
-                        out = isolated.isEmpty ? [] : upsampler.process(isolated)
+                    if opts.onlyMyVoice, let stage, !out.isEmpty {
+                        out = stage.process(out)
                     }
                     if opts.outputGainDB != 0 {
                         let g = powf(10, opts.outputGainDB / 20)
@@ -434,6 +562,9 @@ final class Processor {
                 if load > 1 { sessionSlow += 1 }
             }
 
+            let gate = stage?.gate
+            let gOut = gateOut + (gate?.samplesOut ?? 0)
+            let gOpen = gateOpen + (gate?.samplesOpen ?? 0)
             lock.lock()
             stats.load = loadEMA
             stats.chunks = sessionChunks
@@ -441,6 +572,7 @@ final class Processor {
             stats.maxChunkLoad = sessionMaxLoad
             stats.slowChunks = sessionSlow
             stats.firstAudioMs = firstAudioMs
+            stats.gateOpenFraction = gOut > 0 ? Double(gOpen) / Double(gOut) : nil
             lock.unlock()
         }
     }

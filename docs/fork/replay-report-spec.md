@@ -79,9 +79,12 @@ Steps:
    (threshold 0.45, tuned on the bench and reported with the distribution). Without the model or
    without a training sample, fall back to level: segments within 10 dB of the loudest decile are
    "you". Report which method was used.
-3. **Configurations replayed** (each through `StreamingDenoiser` + `StreamResampler` exactly like
-   `Processor`, offline, using `ModelCache.voiceThreads`): (a) his current settings, (b) voice filter
-   off (baseline), (c) current with 80 ms, (d) current with noise removal toggled. Skip duplicates.
+3. **Configurations replayed** (each through the same `IsolationStage` and `VoiceGate` code as
+   `Processor`, offline, one thread): (a) his current settings, (b) isolation off (baseline),
+   (c) Level gate, (d) Speaker gate, (e) Speaker gate + voice filter, (f) Voice filter if it isn't
+   the current mode. Skip duplicates. (Changed 10 Dec 2026: the 80 ms and noise-toggled runs took
+   ~4 min each and differed little.) A CPU column comes from measured thread CPU time per config;
+   first-word loss after a pause is a headline column.
    Measure model lag by cross-correlation and align output to input.
 4. **Measurements per configuration:** for "others" segments, level in vs out (dB removed); for
    "you" segments, level change; first 300 ms and last 300 ms of each "you" segment (onset/tail

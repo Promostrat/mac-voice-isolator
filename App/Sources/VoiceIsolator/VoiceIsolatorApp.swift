@@ -137,6 +137,20 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Only my voice", isOn: $c.onlyMyVoice)
                     .disabled(!c.isEnabled || !c.hasAnyVoiceSample)
+                // How it keeps others out; one plain caption for the chosen way.
+                Picker("How", selection: $c.isolationMode) {
+                    ForEach(IsolationMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .disabled(!c.isEnabled || !c.onlyMyVoice)
+                .help("How \"Only my voice\" keeps other people out.")
+                Text(c.isolationMode.caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(c.hasVoiceSample
                      ? "Mutes other people talking near you. Trained on \(c.activeInputName)."
                      : (c.hasAnyVoiceSample

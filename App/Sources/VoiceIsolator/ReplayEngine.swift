@@ -11,6 +11,7 @@ struct ReplaySettings {
     var chunkMs: Int
     var removeNoise: Bool
     var onlyMyVoice: Bool
+    var isolation: IsolationMode
     var outputGainDB: Float
 }
 
@@ -44,11 +45,12 @@ enum ReplayEngine {
                     speakerMatch: ReplayModels.hasSpeaker)
     }
 
-    /// Cosine similarity at or above which a stretch of speech counts as Caleb's.
+    /// Cosine similarity at or above which a stretch of speech counts as Caleb's; the same
+    /// value the live speaker gate uses (one constant, in VoiceGate).
     /// Checked on the synthetic bench (10 Dec 2026): his stretches scored 0.81 to 0.91, the
     /// colleagues' -0.01 to 0.32 (the similar-sounding male voice 0.18 to 0.32); 0.45 sits in
     /// the gap, nearer the colleagues because a real mic and room lower his own scores.
-    static let speakerThreshold: Float = 0.45
+    static let speakerThreshold: Float = VoiceGate.speakerThreshold
     /// Below this median similarity for his own segments, the report suggests retraining.
     static let weakTrainingSimilarity: Float = 0.55
 
@@ -105,6 +107,12 @@ private struct ConfigResult {
     var chunks = 0
     var p95Load = 0.0
     var medianLoad = 0.0
+    /// Measured CPU time of this config's processing (thread CPU, everything on one thread)
+    /// over the audio's length: 1.0 = one full core.
+    var cpuShare = 0.0
+    /// Gate modes: share of the time the gate was open; how often VoxLock restarted.
+    var gateOpen: Double?
+    var voiceRestarts: Int?
     // Measurements (dB, output gain taken out).
     var othersRemovedDB: Float?          // all others stretches together (loud ones dominate)
     var othersRemovedMedianDB: Float?    // the typical stretch
@@ -118,6 +126,8 @@ private struct ConfigResult {
     var words: [[Transcriber.Word]] = []   // per segment, in output
     var leakedWords: Int?
     var lostWords: Int?
+    /// First word of his speech after each pause: how many went missing in the output.
+    var firstWordsLost: Int?
 }
 
 private struct Job {
@@ -134,6 +144,7 @@ private struct Job {
     var rawWords: [[Transcriber.Word]] = []
     var results: [ConfigResult] = []
     var asrDone = false
+    var firstWordsCounted = 0   // his onsets with a first word recognised in the original
     var timings: [(String, Double)] = []
 
     init(input: ReplayInput, progress: @escaping (Double, String) -> Void, isCancelled: @escaping () -> Bool) {
@@ -319,19 +330,24 @@ private struct Job {
 
     // MARK: Step 3: configurations
 
-    /// Current settings, voice filter off, 80 ms chunks, noise removal toggled; duplicates
-    /// skipped. The voice filter only counts as on when there's a training sample, as in the app.
+    /// Current settings; isolation off (baseline); each gate; and the voice filter if it isn't
+    /// already the current mode. All at his chunk size, noise setting and gain; duplicates
+    /// skipped. "Only my voice" only counts as on when there's a training sample, as in the app.
     func configurations() -> [Config] {
         let hasSample = !(input.voiceSample48k ?? []).isEmpty
         var current = input.current
         if !hasSample { current.onlyMyVoice = false }
         var list: [Config] = [Config(name: "Your settings", settings: current)]
-        var b = current; b.onlyMyVoice = false
-        list.append(Config(name: "Voice filter off", settings: b))
-        var c = current; c.chunkMs = 80
-        list.append(Config(name: "80 ms chunks", settings: c))
-        var d = current; d.removeNoise.toggle()
-        list.append(Config(name: d.removeNoise ? "Noise removal on" : "Noise removal off", settings: d))
+        var off = current; off.onlyMyVoice = false
+        list.append(Config(name: "Isolation off", settings: off))
+        if hasSample {
+            for mode in [IsolationMode.levelGate, .speakerGate, .speakerGateVoiceFilter, .voiceFilter] {
+                var c = current
+                c.onlyMyVoice = true
+                c.isolation = mode
+                list.append(Config(name: mode.title, settings: c))
+            }
+        }
         var seen: [ReplaySettings] = []
         return list.filter { cfg in
             if seen.contains(where: { $0.same(as: cfg.settings) }) { return false }
@@ -341,14 +357,15 @@ private struct Job {
     }
 
     /// Runs one configuration exactly like `Processor`: 48 kHz chunks -> [DPDFNet] ->
-    /// [VoxLock at 16 kHz -> 48 kHz] -> output gain. Then measures the model lag and aligns.
+    /// ["Only my voice" through the same IsolationStage and VoiceGate code] -> output gain.
+    /// Then measures the delay and aligns. Every model runs with one thread on this thread,
+    /// so the thread's CPU time is the configuration's whole cost.
     func replay(_ config: Config, report: (Double) -> Void) -> ConfigResult? {
         let s = config.settings
         var result = ConfigResult(config: config, voiceFilterRan: false)
         let models = input.models
         var noise: StreamingDenoiser?
-        var voice: StreamingDenoiser?
-        var upsampler: StreamResampler?
+        var stage: IsolationStage?
         if s.removeNoise {
             // One thread: StreamingDenoiser's default, as in the app.
             noise = StreamingDenoiser.noiseSuppressor(model: models.noise)
@@ -358,25 +375,52 @@ private struct Job {
             }
         }
         if s.onlyMyVoice, let sample = input.voiceSample48k {
-            voice = StreamingDenoiser.voiceIsolator(
-                enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: ReplayEngine.modelThreads)
-            if let v = voice, v.setVoiceSample(sample, sampleRate: rate) {
-                upsampler = StreamResampler(from: Double(v.modelSampleRate), to: Double(rate))
-                result.voiceFilterRan = upsampler != nil
-            } else {
-                Diag.error("replay: voice filter could not start")
-                result.problem = "the voice filter could not start (model or training failed to load), so other voices were not removed"
-                voice = nil
+            let mode = s.isolation
+            var voice: StreamingDenoiser?
+            if mode.usesVoiceFilter {
+                voice = StreamingDenoiser.voiceIsolator(
+                    enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: ReplayEngine.modelThreads)
+                if let v = voice, v.setVoiceSample(sample, sampleRate: rate) {
+                    result.voiceFilterRan = true
+                } else {
+                    Diag.error("replay: voice filter could not start")
+                    result.problem = "the voice filter could not start (model or training failed to load), so other voices were not removed"
+                    voice = nil
+                }
+            }
+            var gate: VoiceGate?
+            if let kind = mode.gateKind, result.problem == nil {
+                let detector = ReplayModels.hasVAD ? LiveSpeechDetector(model: ReplayModels.vad) : nil
+                let embedder = kind == .speaker && ReplayModels.hasSpeaker
+                    ? SpeakerEmbedder(model: ReplayModels.speaker, threads: ReplayEngine.modelThreads) : nil
+                if let ref = VoiceGate.reference(sample48k: sample, embedder: embedder) {
+                    gate = VoiceGate(kind: kind, reference: ref, detector: detector, embedder: embedder)
+                }
+                if gate == nil {
+                    Diag.error("replay: voice gate could not start")
+                    result.problem = kind == .speaker && (detector == nil || embedder == nil)
+                        ? "the speech models are missing or failed to load, so the speaker gate could not run"
+                        : "the voice gate could not start (training unusable), so other voices were not removed"
+                } else if detector == nil {
+                    result.problem = "the speech detector is missing, so the level gate ran on level alone (loud noises also open it)"
+                }
+            }
+            stage = IsolationStage(mode: mode, gate: gate, voice: voice)
+            if stage == nil, result.problem == nil {
+                result.problem = "\"Only my voice\" could not start, so other voices were not removed"
             }
         }
 
-        // Half a second of silence after the end flushes what the models still hold.
-        let padded = input.raw48k + [Float](repeating: 0, count: rate / 2)
+        // Half a second of silence after the end flushes what the models still hold, plus
+        // the gate's look-ahead (it hands out audio that much later).
+        let tailPad = rate / 2 + (stage?.gate != nil ? rate * VoiceGate.lookAheadMs / 1000 : 0)
+        let padded = input.raw48k + [Float](repeating: 0, count: tailPad)
         let chunk = s.chunkMs * rate / 1000
         let chunkSeconds = Double(chunk) / Double(rate)
         var out: [Float] = []
         out.reserveCapacity(padded.count + rate)
         var loads: [Double] = []
+        var cpuNanos: UInt64 = 0
         let gain = powf(10, s.outputGainDB / 20)
         var i = 0
         while i + chunk <= padded.count {
@@ -385,16 +429,15 @@ private struct Job {
                 report(Double(i) / Double(padded.count))
             }
             let started = DispatchTime.now().uptimeNanoseconds
+            let cpuStarted = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             var block = Array(padded[i..<i + chunk])
             if let noise { block = noise.process(block, sampleRate: rate) }
-            if let voice, let upsampler, !block.isEmpty {
-                let isolated = voice.process(block, sampleRate: rate)
-                block = isolated.isEmpty ? [] : upsampler.process(isolated)
-            }
+            if let stage, !block.isEmpty { block = stage.process(block) }
             if s.outputGainDB != 0 {
                 for k in block.indices { block[k] = max(-1, min(1, block[k] * gain)) }
             }
             out.append(contentsOf: block)
+            cpuNanos += clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStarted
             let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
             loads.append(elapsed / chunkSeconds)
             i += chunk
@@ -403,6 +446,9 @@ private struct Job {
         let sortedLoads = loads.sorted()
         result.medianLoad = sortedLoads[sortedLoads.count / 2]
         result.p95Load = sortedLoads[min(sortedLoads.count - 1, sortedLoads.count * 95 / 100)]
+        result.cpuShare = Double(cpuNanos) / 1e9 / (Double(loads.count) * chunkSeconds)
+        if let g = stage?.gate { result.gateOpen = g.openFraction }
+        if s.isolation == .speakerGateVoiceFilter, let stage { result.voiceRestarts = stage.voiceRestarts }
 
         // Align: the lag that best matches output to input over Caleb's speech (or any speech).
         let you = segments.filter { $0.who == .you }.map(\.range)
@@ -419,7 +465,8 @@ private struct Job {
     }
 
     /// Lag (output minus input, in samples) with the highest cross-correlation, searched from
-    /// -100 ms to +400 ms on up to 10 s of speech. nil when the output has nothing to match.
+    /// -100 ms to +800 ms (the gates add 300 ms of look-ahead) on up to 10 s of speech. nil
+    /// when the output has nothing to match.
     static func bestLag(input: [Float], output: [Float], over ranges: [Range<Int>], rate: Int) -> Int? {
         var idx: [Int] = []
         let limit = rate * 10
@@ -434,7 +481,7 @@ private struct Job {
         var best: Float = 0
         var bestLag: Int?
         let step = rate / 2000 // 0.5 ms
-        for lag in stride(from: -rate / 10, through: rate * 4 / 10, by: step) {
+        for lag in stride(from: -rate / 10, through: rate * 8 / 10, by: step) {
             var c: Float = 0
             for k in idx {
                 let j = k + lag
@@ -528,8 +575,31 @@ private struct Job {
             let outYou = youIdx.flatMap { results[i].words[$0] }.map { Self.normalise($0.text) }.filter { !$0.isEmpty }
             results[i].lostWords = Self.editDistance(rawYou, outYou)
         }
+        // First word after each pause, measured directly: each stretch of his speech that
+        // starts after a pause is transcribed on its own (from 0.15 s before it), in the
+        // original and in each output; the original's first word must be among the output's
+        // first two. (Crediting words from the long windows above misplaced first words that
+        // follow long silence, so it overstated the loss.)
+        let onsets = youIdx.filter { segments[$0].startsSpeech }
+        func firstWords(_ x: [Float], _ r: Range<Int>) -> [String] {
+            let lo = max(0, r.lowerBound - rate * 15 / 100)
+            let x16 = Self.downsample(Array(x[lo..<min(x.count, r.upperBound)]), to: ReplayEngine.asrRate)
+            return asr.words(x16[...]).map { Self.normalise($0.text) }.filter { !$0.isEmpty }
+        }
+        var firsts: [(Int, String)] = []
+        for s in onsets {
+            if isCancelled() { return false }
+            if let w = firstWords(input.raw48k, segments[s].range).first { firsts.append((s, w)) }
+        }
+        firstWordsCounted = firsts.count
+        for i in results.indices {
+            if isCancelled() { return false }
+            results[i].firstWordsLost = firsts.filter { s, w in
+                !firstWords(results[i].aligned, segments[s].range).prefix(2).contains(w)
+            }.count
+        }
         asrDone = true
-        notes.append("Words counted with Parakeet v3 (offline). Leaked words = words recognised in the output during stretches labelled as others. Words lost = word-level differences (missing, changed or extra) between your stretches in the original audio and in the output.")
+        notes.append("Words counted with Parakeet v3 (offline). Leaked words = words recognised in the output during stretches labelled as others. Words lost = word-level differences (missing, changed or extra) between your stretches in the original audio and in the output. First words lost = stretches of your speech after a pause whose first word (each stretch transcribed on its own, from 0.15 s before it) is not among the first two words recognised in the output.")
         return true
     }
 
@@ -655,15 +725,17 @@ private struct Job {
         md += "Speech found: \(Self.clock(you.reduce(0) { $0 + $1.seconds })) of you in \(you.count) stretches, \(Self.clock(others.reduce(0) { $0 + $1.seconds })) of others in \(others.count) stretches (told apart by \(labelMethod)).\n\n"
         let rawOthersWords = asrDone ? segments.indices.filter { segments[$0].who == .others }.reduce(0) { $0 + rawWords[$1].count } : 0
         let rawYouWords = asrDone ? segments.indices.filter { segments[$0].who == .you }.reduce(0) { $0 + rawWords[$1].count } : 0
-        md += "| Setting | Others removed (typical / overall) | Others stretches cut 20 dB+ | Leaked words | Your level | Your onset (median / worst) | Your tail (median / worst) | Your words lost | Processing time (1 thread) |\n"
-        md += "|---|---|---|---|---|---|---|---|---|\n"
+        md += "| Setting | Leaked words | Your first words lost | Others removed (typical / overall) | Others stretches cut 20 dB+ | Your level | Your onset (median / worst) | Your tail (median / worst) | Your words lost | Gate open | CPU (one core = 100%) |\n"
+        md += "|---|---|---|---|---|---|---|---|---|---|---|\n"
         for r in results {
             let name = r.config.name + " (" + Self.describe(r.config.settings) + ")" + (r.problem != nil ? " ⚠️" : "")
             let leaked = r.leakedWords.map { "\($0) of \(rawOthersWords)" } ?? "not counted"
             let lost = r.lostWords.map { "\($0) of \(rawYouWords)" } ?? "not counted"
-            md += "| \(name) | \(Self.fmt(r.othersRemovedMedianDB)) / \(Self.fmt(r.othersRemovedDB)) | \(r.othersRemovedDB == nil ? "n/a" : "\(r.othersStretchesRemoved) of \(others.count)") | \(leaked) | \(Self.fmtSigned(r.youChangeDB)) | \(Self.fmtSigned(r.onsetMedianDB)) / \(Self.fmtSigned(r.onsetWorstDB)) | \(Self.fmtSigned(r.tailMedianDB)) / \(Self.fmtSigned(r.tailWorstDB)) | \(lost) | \(String(format: "%.0f%% (p95 %.0f%%)", r.medianLoad * 100, r.p95Load * 100)) |\n"
+            let firsts = r.firstWordsLost.map { "\($0) of \(firstWordsCounted)" } ?? "not counted"
+            let open = r.gateOpen.map { String(format: "%.0f%%", $0 * 100) } ?? "n/a"
+            md += "| \(name) | \(leaked) | \(firsts) | \(Self.fmt(r.othersRemovedMedianDB)) / \(Self.fmt(r.othersRemovedDB)) | \(r.othersRemovedDB == nil ? "n/a" : "\(r.othersStretchesRemoved) of \(others.count)") | \(Self.fmtSigned(r.youChangeDB)) | \(Self.fmtSigned(r.onsetMedianDB)) / \(Self.fmtSigned(r.onsetWorstDB)) | \(Self.fmtSigned(r.tailMedianDB)) / \(Self.fmtSigned(r.tailWorstDB)) | \(lost) | \(open) | \(String(format: "%.0f%%", r.cpuShare * 100)) |\n"
         }
-        md += "\nLevels are compared with your output gain taken out, so 0 dB means unchanged; negative means quieter. Others removed: typical is the median stretch, overall is all of their speech together, where any colleague the filter misses dominates. Onset and tail are the first and last 300 ms of each stretch of your speech. Processing time is the median share of real time each chunk took in this replay, on one thread so the replay never competes with live dictation; live, the voice filter uses \(ModelCache.voiceThreads) threads and is faster, so compare the settings with each other, not with 100%. Live slow chunks are in the diagnostics below.\n"
+        md += "\nLeaked words are colleagues' words recognised in the output while they spoke (mostly in your pauses). First words lost: the first word of your speech after each pause, missing from the output. Levels are compared with your output gain taken out, so 0 dB means unchanged; negative means quieter. Others removed: typical is the median stretch, overall is all of their speech together, where any colleague the filter misses dominates. Onset and tail are the first and last 300 ms of each stretch of your speech. Gate open: share of the time the gate let sound through. CPU is the measured processing time over the audio's length, everything on one thread (100% = one full core); live, the voice filter spreads over \(ModelCache.voiceThreads) threads, which finishes sooner but costs about the same CPU or more. Live slow chunks are in the diagnostics below.\n"
         for r in results where r.problem != nil {
             md += "\n⚠️ \(r.config.name): \(r.problem!).\n"
         }
@@ -680,8 +752,10 @@ private struct Job {
             md += "\n```\n" + Self.histogram(sims) + "```\n\n"
         }
         for r in results {
-            md += "- \(r.config.name): model delay \(r.lagMs.map { String(format: "%.1f ms", $0) } ?? "not measurable (output silent)"), median processing load \(String(format: "%.0f%%", r.medianLoad * 100)) of real time over \(r.chunks) chunks\(r.voiceFilterRan ? "" : (r.config.settings.onlyMyVoice ? ", voice filter did NOT run" : "")).\n"
+            let restarts = r.voiceRestarts.map { ", voice filter restarted \($0) times by the gate" } ?? ""
+            md += "- \(r.config.name): delay \(r.lagMs.map { String(format: "%.1f ms", $0) } ?? "not measurable (output silent)"), median chunk load \(String(format: "%.0f%%", r.medianLoad * 100)) of real time (p95 \(String(format: "%.0f%%", r.p95Load * 100))) over \(r.chunks) chunks\(restarts)\(r.voiceFilterRan || !r.config.settings.onlyMyVoice || !r.config.settings.isolation.usesVoiceFilter ? "" : ", voice filter did NOT run").\n"
         }
+        md += "- The gates (level and speaker) run the app's own VoiceGate code: \(VoiceGate.lookAheadMs) ms look-ahead, \(VoiceGate.holdMs) ms hold, \(VoiceGate.fadeMs) ms fades, level window \(Int(VoiceGate.levelWindowDB)) dB below your trained speech level, speaker match every \(VoiceGate.embedEveryMs) ms over the last \(VoiceGate.embedWindowMs) ms while speech is heard. The speaker gate + voice filter runs the voice filter only while the gate is open, restarting it fresh each time the gate opens.\n"
         md += "- The replay runs each setting one after another on one thread at low priority, on this Mac as it is now, so processing times depend on what else was running.\n"
         md += "- Time taken: " + timings.map { "\($0.0) \(String(format: "%.1f s", $0.1))" }.joined(separator: ", ") + ".\n"
 
@@ -792,6 +866,7 @@ private struct Job {
         }
         if let l = r.leakedWords { parts.append("let \(l) of their words through") }
         if let l = r.lostWords { parts.append("changed or lost \(l) of yours") }
+        if let f = r.firstWordsLost { parts.append("lost the first word after a pause \(f) of \(firstWordsCounted) times") }
         if let o = r.onsetMedianDB { parts.append(String(format: "and changed the start of your speech by %@ dB", Self.signed(o))) }
         var s = parts.isEmpty ? "" : "In this replay " + parts.joined(separator: ", ") + "."
         if r.config.name == results.first?.config.name { s += " That's what you already use; no other setting did clearly better." }
@@ -802,7 +877,7 @@ private struct Job {
     // MARK: Formatting
 
     static func describe(_ s: ReplaySettings) -> String {
-        "\(s.chunkMs) ms, noise removal \(s.removeNoise ? "on" : "off"), voice filter \(s.onlyMyVoice ? "on" : "off")"
+        "\(s.chunkMs) ms, noise removal \(s.removeNoise ? "on" : "off"), only my voice \(s.onlyMyVoice ? s.isolation.title.lowercased() : "off")"
     }
     static func fmt(_ v: Float?) -> String { v.map { String(format: "%.1f dB", $0) } ?? "n/a" }
     static func fmtSigned(_ v: Float?) -> String { v.map { signed($0) + " dB" } ?? "n/a" }
@@ -832,7 +907,8 @@ private struct Job {
 
 private extension ReplaySettings {
     func same(as o: ReplaySettings) -> Bool {
-        chunkMs == o.chunkMs && removeNoise == o.removeNoise && onlyMyVoice == o.onlyMyVoice && outputGainDB == o.outputGainDB
+        chunkMs == o.chunkMs && removeNoise == o.removeNoise && onlyMyVoice == o.onlyMyVoice
+            && (!onlyMyVoice || isolation == o.isolation) && outputGainDB == o.outputGainDB
     }
 }
 

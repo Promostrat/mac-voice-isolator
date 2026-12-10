@@ -1,22 +1,36 @@
 import CSherpaOnnx
 import Foundation
 
-/// Thin Swift wrappers over the sherpa-onnx models the replay report uses (Promostrat fork):
-///   - Silero VAD: finds stretches of speech.
-///   - WeSpeaker ResNet34: a voice "fingerprint" to tell Caleb from colleagues.
-///   - Parakeet TDT 0.6B v3: offline transcription, to count words that leak through.
-/// They are optional downloads (scripts/fetch-replay-models.sh); the app never fetches them.
+/// Thin Swift wrappers over the sherpa-onnx models the voice gates and the replay report use
+/// (Promostrat fork):
+///   - Silero VAD: finds stretches of speech (shipped in the app).
+///   - WeSpeaker ResNet34: a voice "fingerprint" to tell Caleb from colleagues (shipped in the app).
+///   - Parakeet TDT 0.6B v3: offline transcription, to count words that leak through
+///     (optional download, scripts/fetch-replay-models.sh; the app never fetches it).
 /// All three work on 16 kHz mono. Not thread-safe: create and use each on one thread.
 
-/// Where the optional replay models live, and which of them are present.
+/// Where the replay models live, and which of them are present. The speech detector and
+/// the voice matcher ship inside the app (the voice gates use them live); the copies in the
+/// optional download folder are only used when the app's own are missing. Parakeet is only
+/// ever in the download folder.
 enum ReplayModels {
     /// `~/Library/Application Support/VoiceIsolator/ReplayModels`. Settable so a test
     /// harness can point it at another (or a missing) folder.
     static var directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("VoiceIsolator/ReplayModels", isDirectory: true)
+    /// The app bundle's model folder. Settable for a test harness (nil = none).
+    static var bundledDirectory: URL? = Bundle.main.resourceURL?.appendingPathComponent("Models", isDirectory: true)
 
-    static var vad: URL { directory.appendingPathComponent("silero_vad.onnx") }
-    static var speaker: URL { directory.appendingPathComponent("speaker.onnx") }
+    /// The bundled copy if there is one, else the download folder's.
+    private static func preferBundled(_ name: String) -> URL {
+        if let b = bundledDirectory?.appendingPathComponent(name), FileManager.default.fileExists(atPath: b.path) {
+            return b
+        }
+        return directory.appendingPathComponent(name)
+    }
+
+    static var vad: URL { preferBundled("silero_vad.onnx") }
+    static var speaker: URL { preferBundled("speaker.onnx") }
     static var parakeetEncoder: URL { directory.appendingPathComponent("parakeet/encoder.int8.onnx") }
     static var parakeetDecoder: URL { directory.appendingPathComponent("parakeet/decoder.int8.onnx") }
     static var parakeetJoiner: URL { directory.appendingPathComponent("parakeet/joiner.int8.onnx") }
@@ -98,6 +112,47 @@ final class SpeechDetector {
         drain()
         return found.sorted { $0.lowerBound < $1.lowerBound }
     }
+}
+
+/// Silero voice activity detector fed a few milliseconds at a time, for the voice gates:
+/// says whether speech is going on right now. Tuned to react fast (0.1 s of speech to
+/// start, 0.1 s of silence to stop); the gate's own hold covers word tails.
+final class LiveSpeechDetector {
+    static let sampleRate = 16000
+    private let handle: OpaquePointer
+
+    init?(model: URL) {
+        let strings = CStrings()
+        var config = SherpaOnnxVadModelConfig()
+        config.silero_vad.model = strings.make(model.path)
+        config.silero_vad.threshold = 0.5
+        config.silero_vad.min_silence_duration = 0.1
+        config.silero_vad.min_speech_duration = 0.1
+        config.silero_vad.max_speech_duration = 20
+        config.silero_vad.window_size = 512
+        config.sample_rate = Int32(Self.sampleRate)
+        config.num_threads = 1
+        config.provider = strings.make("cpu")
+        config.debug = 0
+        guard let h = SherpaOnnxCreateVoiceActivityDetector(&config, 30) else { return nil }
+        handle = h
+    }
+
+    deinit { SherpaOnnxDestroyVoiceActivityDetector(handle) }
+
+    /// Feeds 16 kHz audio; returns whether speech is detected now. Finished segments are
+    /// discarded at once (the gate doesn't use them), so memory stays flat.
+    func accept(_ samples: ArraySlice<Float>) -> Bool {
+        if !samples.isEmpty {
+            samples.withUnsafeBufferPointer { buf in
+                SherpaOnnxVoiceActivityDetectorAcceptWaveform(handle, buf.baseAddress, Int32(buf.count))
+            }
+        }
+        if SherpaOnnxVoiceActivityDetectorEmpty(handle) == 0 { SherpaOnnxVoiceActivityDetectorClear(handle) }
+        return SherpaOnnxVoiceActivityDetectorDetected(handle) != 0
+    }
+
+    func reset() { SherpaOnnxVoiceActivityDetectorReset(handle) }
 }
 
 /// Speaker embedding extractor: a fixed-length vector per stretch of speech; the

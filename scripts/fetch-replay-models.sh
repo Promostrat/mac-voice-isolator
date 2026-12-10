@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Downloads the models the replay report uses (optional; the app itself never goes online).
 # Installs them to ~/Library/Application Support/VoiceIsolator/ReplayModels.
+# The app ships its own copies of Silero VAD and WeSpeaker (scripts/fetch-deps.sh) and prefers
+# those; the copies here are only a fallback. Parakeet is only ever fetched here.
 #   - Parakeet TDT 0.6B v3 int8 (NVIDIA, CC-BY-4.0), sherpa-onnx export: transcription
 #   - Silero VAD (MIT): finds speech
 #   - WeSpeaker ResNet34 VoxCeleb (Apache-2.0): tells your voice from others

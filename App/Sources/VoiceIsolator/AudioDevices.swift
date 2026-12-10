@@ -168,7 +168,59 @@ extension AudioDevices {
         }
         guard err == noErr, let value else { return nil }
         let number = value.takeRetainedValue() as? NSNumber
-        return number?.intValue ?? 0
+        let driverCount = number?.intValue ?? 0
+        // Fork: the driver's count can go stale (a client that started I/O but was
+        // never seen to stop left a phantom listener, which kept processing running
+        // for hours). macOS 14+ can say which processes really read the device, so
+        // trust that and log any disagreement. The driver's change notification
+        // still tells us when to re-check.
+        if #available(macOS 14.0, *), let real = processesReading(device) {
+            if real != driverCount {
+                Diag.note("virtual mic: driver reports \(driverCount) listener(s), macOS reports \(real); using macOS")
+            }
+            return real
+        }
+        return driverCount
+    }
+
+    /// Number of other processes currently reading `device`'s input, or nil if
+    /// macOS can't say.
+    @available(macOS 14.0, *)
+    static func processesReading(_ device: AudioDeviceID) -> Int? {
+        func objects(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector,
+                     _ scope: AudioObjectPropertyScope) -> [AudioObjectID]? {
+            var a = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+            var size: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(obj, &a, 0, nil, &size) == noErr else { return nil }
+            var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+            guard ids.isEmpty || AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &ids) == noErr else { return nil }
+            return ids
+        }
+        func u32(_ obj: AudioObjectID, _ sel: AudioObjectPropertySelector) -> UInt32 {
+            var a = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+            var v: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            AudioObjectGetPropertyData(obj, &a, 0, nil, &size, &v)
+            return v
+        }
+        guard let processes = objects(AudioObjectID(kAudioObjectSystemObject),
+                                      kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal)
+        else { return nil }
+        let me = getpid()
+        var count = 0
+        for p in processes where u32(p, kAudioProcessPropertyIsRunningInput) != 0 {
+            var a = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID, mScope: kAudioObjectPropertyScopeGlobal,
+                                               mElement: kAudioObjectPropertyElementMain)
+            var pid: pid_t = 0
+            var size = UInt32(MemoryLayout<pid_t>.size)
+            AudioObjectGetPropertyData(p, &a, 0, nil, &size, &pid)
+            if pid == me { continue }
+            if objects(p, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeInput)?.contains(device) == true {
+                count += 1
+            }
+        }
+        return count
     }
 }
 
@@ -181,7 +233,13 @@ final class VirtualMicUsageWatcher {
 
     init(device: AudioDeviceID, onChange: @escaping () -> Void) {
         self.device = device
-        let block: AudioObjectPropertyListenerBlock = { _, _ in onChange() }
+        // Re-check shortly after each change too: macOS may update its list of
+        // reading processes a moment after the driver announces a change.
+        let block: AudioObjectPropertyListenerBlock = { _, _ in
+            onChange()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { onChange() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { onChange() }
+        }
         self.block = block
         AudioObjectAddPropertyListenerBlock(device, &address, DispatchQueue.main, block)
     }

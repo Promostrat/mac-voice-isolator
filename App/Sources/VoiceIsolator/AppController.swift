@@ -14,6 +14,9 @@ final class AppController: ObservableObject {
     @Published var isEnabled: Bool { didSet { save(); pushOptions() } }
     @Published var removeNoise: Bool { didSet { save(); pushOptions() } }
     @Published var onlyMyVoice: Bool { didSet { save(); pushOptions() } }
+    /// How "Only my voice" works (Promostrat fork, 10 Dec 2026). Default: the voice filter,
+    /// until the replay report shows a gate does better on his real audio.
+    @Published var isolationMode: IsolationMode { didSet { save(); pushOptions() } }
     @Published var chunkMs: Int { didSet { save(); pushOptions() } }
     @Published var outputGainDB: Double { didSet { save(); pushOptions() } }
     @Published var selectedInputUID: String { didSet { save(); restart() } }
@@ -115,10 +118,12 @@ final class AppController: ObservableObject {
         defaults.register(defaults: [
             "isEnabled": true, "removeNoise": true, "onlyMyVoice": false,
             "chunkMs": 40, "outputGainDB": 0.0, "selectedInputUID": "",
+            "isolationMode": IsolationMode.speakerGate.rawValue, // default since 10 Dec 2026: best on the synthetic replay
         ])
         isEnabled = defaults.bool(forKey: "isEnabled")
         removeNoise = defaults.bool(forKey: "removeNoise")
         onlyMyVoice = defaults.bool(forKey: "onlyMyVoice")
+        isolationMode = IsolationMode(rawValue: defaults.string(forKey: "isolationMode") ?? "") ?? .speakerGate
         chunkMs = defaults.integer(forKey: "chunkMs")
         outputGainDB = defaults.double(forKey: "outputGainDB")
         selectedInputUID = defaults.string(forKey: "selectedInputUID") ?? ""
@@ -164,11 +169,16 @@ final class AppController: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.modelIdleTimeout, execute: work)
     }
 
+    /// Preloads only what the chosen setup needs (and, for the gates, his voice on this mic).
     private func preloadModels() {
+        let isolating = isEnabled && onlyMyVoice && hasAnyVoiceSample
         pipeline.modelCache.preload(
             models: models,
             noise: isEnabled && removeNoise,
-            voice: isEnabled && onlyMyVoice && hasAnyVoiceSample)
+            voice: isolating && isolationMode.usesVoiceFilter,
+            gate: isolating && isolationMode.gateKind != nil,
+            speaker: isolationMode.gateKind == .speaker,
+            voiceSample: voiceSample)
     }
 
     // MARK: - Mic permission
@@ -198,6 +208,7 @@ final class AppController: ObservableObject {
             enabled: isEnabled,
             removeNoise: removeNoise,
             onlyMyVoice: onlyMyVoice && voiceSample != nil,
+            isolation: isolationMode,
             chunkMs: chunkMs,
             outputGainDB: Float(outputGainDB))
     }
@@ -269,6 +280,8 @@ final class AppController: ObservableObject {
             stopAudio(reason: "no app using the virtual mic")
             isIdle = true
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
+            // Now the mic is known, the gates can prepare his voice for it.
+            preloadModels()
             return
         }
         isIdle = false
@@ -279,7 +292,7 @@ final class AppController: ObservableObject {
             try pipeline.start(input: input, output: virtualMic, models: models,
                                options: currentOptions, voiceSample: voiceSample)
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
-            Diag.note("audio started on \(input.name): voice filter \(currentOptions.onlyMyVoice ? "on" : "off"), noise filter \(removeNoise ? "on" : "off"), \(chunkMs) ms, gain \(Int(outputGainDB)) dB")
+            Diag.note("audio started on \(input.name): only my voice \(currentOptions.onlyMyVoice ? isolationMode.title : "off"), noise filter \(removeNoise ? "on" : "off"), \(chunkMs) ms, gain \(Int(outputGainDB)) dB")
         } catch {
             errorText = error.localizedDescription
             Diag.error("audio failed to start: \(error.localizedDescription)")
@@ -292,7 +305,10 @@ final class AppController: ObservableObject {
         if let s = pipeline.processor?.currentStats() {
             let seconds = Double(s.chunks * chunkMs) / 1000
             let avg = s.chunks > 0 ? Int(s.loadSum / Double(s.chunks) * 100) : 0
-            Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), voice filter \(s.voiceFilterDown && currentOptions.onlyMyVoice ? "DOWN" : (currentOptions.onlyMyVoice ? "on" : "off"))")
+            let isolating = currentOptions.onlyMyVoice
+            let mode = isolating ? isolationMode.title + (s.voiceFilterDown ? " DOWN" : "") : "off"
+            let gate = isolating ? s.gateOpenFraction.map { ", gate open \(Int(($0 * 100).rounded()))%" } ?? "" : ""
+            Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), only my voice \(mode)\(gate)")
         }
         let processor = pipeline.processor
         let mic = pipeline.inputDevice
@@ -383,6 +399,10 @@ final class AppController: ObservableObject {
         if isEnabled, onlyMyVoice, !activeInputUID.isEmpty, !hasVoiceSample {
             warning = "\"Only my voice\" is on, but your voice isn't trained on \(activeInputName). "
                 + "Other voices are NOT being removed. Use Train my voice."
+        } else if isEnabled, onlyMyVoice, let models, isolationMode.gateKind != nil, !models.hasGateModels {
+            // Shown even while idle: the install is missing the gate models.
+            warning = "The \(isolationMode.title.lowercased()) needs speech models that are missing from the app, "
+                + "so other voices are NOT being removed. Reinstall the app, or pick Voice filter."
         }
         if let stats = pipeline.processor?.currentStats() {
             setIfChanged(\.cpuLoad, (stats.load * 100).rounded() / 100)
@@ -529,7 +549,8 @@ final class AppController: ObservableObject {
         replayMessage = nil
         let started = Date()
         let settings = ReplaySettings(chunkMs: chunkMs, removeNoise: removeNoise,
-                                      onlyMyVoice: onlyMyVoice, outputGainDB: Float(outputGainDB))
+                                      onlyMyVoice: onlyMyVoice, isolation: isolationMode,
+                                      outputGainDB: Float(outputGainDB))
         Diag.note("replay report started")
 
         // Progress from the engine, forwarded to the UI only when it visibly changes.
@@ -657,7 +678,7 @@ final class AppController: ObservableObject {
             "",
             "## Setup",
             "- App \(Self.appVersion), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string"))",
-            "- Processing: \(isEnabled ? "on" : "off"); Only my voice: \(onlyMyVoice ? "on" : "off"); Remove background noise: \(removeNoise ? "on" : "off")",
+            "- Processing: \(isEnabled ? "on" : "off"); Only my voice: \(onlyMyVoice ? "on (\(isolationMode.title))" : "off"); Remove background noise: \(removeNoise ? "on" : "off")",
             "- Latency \(chunkMs) ms, output gain \(Int(outputGainDB)) dB, voice model threads \(ModelCache.voiceThreads), launch at login \(launchAtLogin ? "on" : "off")",
             "- Chosen mic: \(selectedInputUID.isEmpty ? "System default" : (inputs.first { $0.uid == selectedInputUID }?.name ?? "not connected"))",
             "- Mics available: \(inputs.map(\.name).joined(separator: ", "))",
@@ -686,6 +707,7 @@ final class AppController: ObservableObject {
         defaults.set(isEnabled, forKey: "isEnabled")
         defaults.set(removeNoise, forKey: "removeNoise")
         defaults.set(onlyMyVoice, forKey: "onlyMyVoice")
+        defaults.set(isolationMode.rawValue, forKey: "isolationMode")
         defaults.set(chunkMs, forKey: "chunkMs")
         defaults.set(outputGainDB, forKey: "outputGainDB")
         defaults.set(selectedInputUID, forKey: "selectedInputUID")
