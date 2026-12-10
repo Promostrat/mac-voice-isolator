@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct VoiceIsolatorApp: App {
@@ -19,7 +20,7 @@ struct VoiceIsolatorApp: App {
             MenuView()
                 .environmentObject(controller)
         } label: {
-            MenuBarIcon(name: menuBar.name)
+            MenuBarIcon(state: menuBar.state)
         }
         .menuBarExtraStyle(.window)
     }
@@ -29,18 +30,27 @@ struct VoiceIsolatorApp: App {
 /// apps' icons, so render it at a fixed size like the system's own status icons.
 /// (Promostrat fork.)
 struct MenuBarIcon: View {
-    let name: String
+    let state: MenuBarIconState
     static let pointSize: CGFloat = 16
 
     var body: some View {
-        let config = NSImage.SymbolConfiguration(pointSize: Self.pointSize, weight: .medium)
-        if let image = NSImage(systemSymbolName: name, accessibilityDescription: "Mac Voice Isolator")?
-            .withSymbolConfiguration(config) {
-            let _ = (image.isTemplate = true)
+        if let image = Self.render(state) {
             Image(nsImage: image)
         } else {
-            Image(systemName: name)
+            Image(systemName: state.name)
         }
+    }
+
+    static func render(_ state: MenuBarIconState) -> NSImage? {
+        var config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+        if state.alert {
+            // Same icon, drawn red, so it's clear which app needs attention.
+            config = config.applying(NSImage.SymbolConfiguration(paletteColors: [.systemRed]))
+        }
+        let image = NSImage(systemSymbolName: state.name, accessibilityDescription: "Mac Voice Isolator")?
+            .withSymbolConfiguration(config)
+        image?.isTemplate = !state.alert
+        return image
     }
 }
 
@@ -126,13 +136,16 @@ struct MenuView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Only my voice", isOn: $c.onlyMyVoice)
-                    .disabled(!c.isEnabled || !c.hasVoiceSample)
+                    .disabled(!c.isEnabled || !c.hasAnyVoiceSample)
                 Text(c.hasVoiceSample
-                     ? "Mutes other people talking near you."
-                     : "Train your voice first so the app knows who to keep.")
+                     ? "Mutes other people talking near you. Trained on \(c.activeInputName)."
+                     : (c.hasAnyVoiceSample
+                        ? "Not trained on \(c.activeInputName) yet. Each mic needs its own training."
+                        : "Train your voice first so the app knows who to keep."))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button(c.hasVoiceSample ? "Retrain my voice..." : "Train my voice...") {
+                    .foregroundStyle(c.hasAnyVoiceSample && !c.hasVoiceSample ? .red : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(c.hasVoiceSample ? "Retrain my voice on this mic..." : "Train my voice on this mic...") {
                     EnrollmentWindow.show(controller: c)
                 }
                 .buttonStyle(.link)
@@ -178,15 +191,15 @@ struct MenuView: View {
             }
         } else if let error = c.errorText {
             Label(error, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange).font(.callout)
+                .foregroundStyle(.red).font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
         } else if let warning = c.warningText {
             Label(warning, systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange).font(.callout)
+                .foregroundStyle(.red).font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
         } else if c.isIdle {
             VStack(alignment: .leading, spacing: 2) {
-                Label("Ready. Mic is off.", systemImage: "moon.zzz.fill")
+                Label("Ready on \(c.activeInputName). Mic is off.", systemImage: "moon.zzz.fill")
                     .foregroundStyle(.secondary).font(.callout)
                 Text("Turns on when a call app uses Voice Isolator Microphone.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -224,6 +237,20 @@ struct SettingsView: View {
                     .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
             }
             Toggle("Launch at login", isOn: $c.launchAtLogin)
+            Section("Diagnostics") {
+                Text("A local record of each dictation: start delay, CPU load, dropouts and problems. "
+                     + "No audio is recorded. Copy or save it to review how things went.")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Copy diagnostics") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(c.diagnosticsReport(fullLog: false), forType: .string)
+                    }
+                    Button("Save diagnostics...") { DiagnosticsExport.save(c.diagnosticsReport(fullLog: false), name: "diagnostics") }
+                    Button("Save full log...") { DiagnosticsExport.save(c.diagnosticsReport(fullLog: true), name: "full log") }
+                }
+            }
             LabeledContent("Version") {
                 Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
                     .foregroundStyle(.secondary)
@@ -232,6 +259,25 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Saves a diagnostics report as a Markdown file the user picks.
+@MainActor
+enum DiagnosticsExport {
+    static func save(_ markdown: String, name: String) {
+        let panel = NSSavePanel()
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HHmm"
+        panel.nameFieldStringValue = "Mac Voice Isolator \(name) \(df.string(from: Date())).md"
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try markdown.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            Diag.error("couldn't save diagnostics: \(error.localizedDescription)")
+        }
     }
 }
 
@@ -294,8 +340,15 @@ struct EnrollmentView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Tip: do this in a quiet room, with nobody else talking.")
+            Text("Recording from **\(c.activeInputName)**. Each microphone gets its own training, "
+                 + "because the same voice sounds different through each. Do this in a quiet moment, "
+                 + "with the mic where it normally sits and nobody else talking.")
                 .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if c.hasAnyVoiceSample {
+                Text("Trained on: " + c.voiceSamples.values.map(\.micName).sorted().joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
 
             LevelRow(label: "Mic", level: c.inputLevel)
 
@@ -311,7 +364,7 @@ struct EnrollmentView: View {
 
             HStack {
                 if c.hasVoiceSample && !c.isRecording {
-                    Button("Delete my voice sample", role: .destructive) { c.deleteVoiceSample() }
+                    Button("Delete training for this mic", role: .destructive) { c.deleteVoiceSample() }
                 }
                 Spacer()
                 if c.isRecording {

@@ -1,9 +1,5 @@
 import CAudioIO
 import Foundation
-import OSLog
-
-/// Local diagnostics (macOS unified log only). See docs/fork/CHANGES.md.
-let diagnostics = Logger(subsystem: "agency.prompt-digital.VoiceIsolator", category: "audio")
 
 /// What the processing thread should do. Copied under a lock by the thread.
 struct ProcessingOptions: Equatable {
@@ -72,11 +68,18 @@ final class ModelCache {
         return Int(vi_threads_boost_new(&ids, ids.count, 15))
     }
 
+    /// "priority x count" for the app's plain threads, to check the raise worked.
+    static func describeThreads() -> String {
+        var buf = [CChar](repeating: 0, count: 256)
+        vi_threads_describe(&buf, buf.count)
+        return String(cString: buf)
+    }
+
     static func makeBoosted(_ name: String, _ make: () -> StreamingDenoiser?) -> StreamingDenoiser? {
         let started = Date()
         let model = make()
         let raised = raiseWorkerThreads()
-        diagnostics.notice("\(name, privacy: .public) model \(model == nil ? "FAILED" : "loaded", privacy: .public) in \(Int(Date().timeIntervalSince(started) * 1000), privacy: .public) ms, \(raised, privacy: .public) worker threads raised")
+        Diag.note("\(name) model \(model == nil ? "FAILED to load" : "loaded") in \(Int(Date().timeIntervalSince(started) * 1000)) ms, \(raised) worker threads raised")
         return model
     }
 
@@ -87,7 +90,7 @@ final class ModelCache {
         noise = nil
         voice = nil
         lock.unlock()
-        if had { diagnostics.notice("models unloaded after idle timeout") }
+        if had { Diag.note("models unloaded after 1 h unused") }
     }
 
     func checkout() -> (noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
@@ -139,6 +142,12 @@ final class Processor {
 
     struct Stats {
         var load: Double = 0         // processing time / audio time
+        // Session totals, for the diagnostics log.
+        var chunks = 0
+        var loadSum = 0.0
+        var maxChunkLoad = 0.0
+        var slowChunks = 0           // chunks that took longer than real time
+        var firstAudioMs: Int?       // start of processing to first audio out
         var modelError: String?
         /// Set while the voice filter is switched on but not filtering.
         var voiceFilterDown = false
@@ -215,8 +224,11 @@ final class Processor {
         lock.unlock()
     }
 
+    private var startedAt = DispatchTime.now()
+
     func start() {
         lock.lock()
+        startedAt = DispatchTime.now()
         running = true
         lock.unlock()
         let t = Thread { [weak self] in self?.run() }
@@ -266,6 +278,9 @@ final class Processor {
         var pending: [Float] = []
         pending.reserveCapacity(Self.rate)
         var loadEMA = 0.0
+        var sessionChunks = 0, sessionSlow = 0
+        var sessionLoadSum = 0.0, sessionMaxLoad = 0.0
+        var firstAudioMs: Int?
         var chunksDone = 0
 
         while true {
@@ -369,21 +384,34 @@ final class Processor {
 
                 if !out.isEmpty {
                     _ = out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
+                    if firstAudioMs == nil {
+                        firstAudioMs = Int((DispatchTime.now().uptimeNanoseconds - startedAt.uptimeNanoseconds) / 1_000_000)
+                    }
                 }
 
                 chunksDone += 1
                 if chunksDone == 10 || chunksDone == 100 {
                     let raised = ModelCache.raiseWorkerThreads()
-                    if raised > 0 { diagnostics.notice("raised \(raised, privacy: .public) more worker threads") }
+                    if raised > 0 { Diag.note("raised \(raised) more worker threads") }
+                    if chunksDone == 100 { Diag.note("thread priorities: \(ModelCache.describeThreads())") }
                 }
 
                 let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
                 let load = elapsed / (Double(chunk) / Double(Self.rate))
                 loadEMA = loadEMA * 0.9 + load * 0.1
+                sessionChunks += 1
+                sessionLoadSum += load
+                sessionMaxLoad = max(sessionMaxLoad, load)
+                if load > 1 { sessionSlow += 1 }
             }
 
             lock.lock()
             stats.load = loadEMA
+            stats.chunks = sessionChunks
+            stats.loadSum = sessionLoadSum
+            stats.maxChunkLoad = sessionMaxLoad
+            stats.slowChunks = sessionSlow
+            stats.firstAudioMs = firstAudioMs
             lock.unlock()
         }
     }

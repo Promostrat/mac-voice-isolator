@@ -1,6 +1,7 @@
 #include "CAudioIO.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -390,6 +391,35 @@ int vi_threads_boost_new(const uint64_t *before, size_t count, int importance)
     struct boost_ctx c = {before, count, importance, 0};
     for_each_plain_thread(boost_one, &c);
     return c.boosted;
+}
+
+struct describe_ctx { int counts[128]; };
+
+static void describe_one(thread_act_t t, uint64_t id, void *p)
+{
+    (void)id;
+    struct describe_ctx *c = p;
+    thread_extended_info_data_t ext;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    if (thread_info(t, THREAD_EXTENDED_INFO, (thread_info_t)&ext, &count) == KERN_SUCCESS
+        && ext.pth_priority >= 0 && ext.pth_priority < 128) {
+        c->counts[ext.pth_priority]++;
+    }
+}
+
+void vi_threads_describe(char *buf, size_t len)
+{
+    struct describe_ctx c = {{0}};
+    for_each_plain_thread(describe_one, &c);
+    size_t used = 0;
+    buf[0] = 0;
+    for (int pri = 0; pri < 128 && used + 1 < len; pri++) {
+        if (c.counts[pri]) {
+            int n = snprintf(buf + used, len - used, "%s%d x%d", used ? ", " : "", pri, c.counts[pri]);
+            if (n < 0) break;
+            used += (size_t)n;
+        }
+    }
 }
 
 OSStatus vi_attach_input(vi_io *io, AudioUnit unit)

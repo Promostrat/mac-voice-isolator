@@ -104,6 +104,9 @@ size_t vi_threads_snapshot(uint64_t *ids, size_t max_ids);
 /// priority levels. Returns how many threads were raised.
 int vi_threads_boost_new(const uint64_t *before, size_t count, int importance);
 
+/// Writes "priority x count, ..." for the task's non-GCD threads into `buf`.
+void vi_threads_describe(char *buf, size_t len);
+
 /// Installs vi_input_render as the input callback of a mic AUHAL and remembers
 /// the unit so the callback can pull samples from it.
 OSStatus vi_attach_input(vi_io *io, AudioUnit unit);

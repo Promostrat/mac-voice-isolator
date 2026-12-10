@@ -22,35 +22,38 @@ final class AppController: ObservableObject {
     @Published private(set) var inputs: [AudioDevice] = []
     @Published private(set) var activeInputName = ""
     @Published private(set) var driverInstalled = false {
-        didSet { if driverInstalled != oldValue { diagnostics.notice("driver found: \(self.driverInstalled, privacy: .public)") } }
+        didSet { if driverInstalled != oldValue { Diag.note("driver found: \(driverInstalled)") } }
     }
     @Published private(set) var micAllowed = true
     @Published private(set) var modelsFound = true
     @Published private(set) var errorText: String? {
-        didSet { if errorText != oldValue { diagnostics.notice("status error: \(self.errorText ?? "none", privacy: .public)") } }
+        didSet { if errorText != oldValue { Diag.note("status error: \(errorText ?? "none")") } }
     }
-    /// Problems while audio is flowing: the voice filter not filtering, processing
-    /// falling behind, or the chosen mic missing. Recomputed live, so it clears
-    /// itself once the problem goes away. (Promostrat fork.)
+    /// Problems that mean "Only my voice" isn't protecting you right now: the voice
+    /// filter not filtering, processing falling behind, or no voice training for
+    /// the mic in use. Recomputed live, so it clears itself. (Promostrat fork.)
     @Published private(set) var warningText: String? {
-        didSet { if warningText != oldValue { diagnostics.notice("status warning: \(self.warningText ?? "none", privacy: .public)") } }
+        didSet { if warningText != oldValue { Diag.note("status warning: \(warningText ?? "none")") } }
     }
-    private var micFallbackWarning: String?
     private var lastOverflows: UInt32 = 0
     private var behindTicks = 0
     private var logTicks = 0
     private var lastLoggedUnderruns: UInt32 = 0
     private var lastLoggedOverflows: UInt32 = 0
-    /// Local diagnostics only (macOS unified log). Read with:
-    /// log show --last 10m --predicate 'subsystem == "agency.prompt-digital.VoiceIsolator"'
-    private let log = diagnostics
     /// Loaded models are dropped after this long unused (Caleb, 10 Dec 2026).
     static let modelIdleTimeout: TimeInterval = 60 * 60
     private var modelIdleWork: DispatchWorkItem?
     @Published private(set) var inputLevel: Float = 0
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
-    @Published private(set) var hasVoiceSample = false
+    /// Voice training per microphone (Caleb, 10 Dec 2026): a collar mic and the
+    /// built-in mic make the same voice sound different, so each gets its own.
+    @Published private(set) var voiceSamples: [String: VoiceSampleInfo] = [:]
+    @Published private(set) var activeInputUID = ""
+    /// Trained on the mic in use right now.
+    var hasVoiceSample: Bool { voiceSamples[activeInputUID] != nil }
+    var hasAnyVoiceSample: Bool { !voiceSamples.isEmpty }
+    private var startupChecked = false
     /// True while no call app is using the virtual mic: the real mic is closed.
     @Published private(set) var isIdle = false
 
@@ -80,11 +83,15 @@ final class AppController: ObservableObject {
     /// redraws when the icon itself changes (not on every meter tick).
     let menuBar = MenuBarIconModel()
 
-    var menuBarIcon: String {
-        if !isEnabled { return "mic.slash" }
-        if errorText != nil || warningText != nil || !driverInstalled { return "exclamationmark.triangle" }
-        if isIdle { return "waveform.circle" }
-        return onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill"
+    /// The usual icon, drawn red when something needs attention (Caleb: a red
+    /// version of the regular icon, so it's clear which app it is).
+    var menuBarIcon: MenuBarIconState {
+        if !isEnabled { return MenuBarIconState(name: "mic.slash", alert: false) }
+        let alert = startupChecked && (errorText != nil || warningText != nil || !driverInstalled)
+        let name: String
+        if isIdle { name = "waveform.circle" }
+        else { name = onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill" }
+        return MenuBarIconState(name: name, alert: alert)
     }
 
     init() {
@@ -101,8 +108,10 @@ final class AppController: ObservableObject {
         selectedInputUID = defaults.string(forKey: "selectedInputUID") ?? ""
 
         modelsFound = models != nil
-        voiceSample = VoiceSampleStore.load()
-        hasVoiceSample = voiceSample != nil
+        VoiceSampleStore.migrateLegacy(toMic: selectedInputUID.isEmpty
+            ? AudioDevices.resolveInput(uid: "") : AudioDevices.inputs().first { $0.uid == selectedInputUID })
+        voiceSamples = VoiceSampleStore.all()
+        Diag.note("app \(Self.appVersion) launched; voice trained on: \(voiceSamples.values.map(\.micName).sorted().joined(separator: ", ").ifEmpty("no mics"))")
 
         watcher = AudioDeviceWatcher { [weak self] in
             Task { @MainActor in self?.devicesChanged() }
@@ -135,7 +144,7 @@ final class AppController: ObservableObject {
         pipeline.modelCache.preload(
             models: models,
             noise: isEnabled && removeNoise,
-            voice: isEnabled && onlyMyVoice && hasVoiceSample)
+            voice: isEnabled && onlyMyVoice && hasAnyVoiceSample)
     }
 
     // MARK: - Mic permission
@@ -164,7 +173,7 @@ final class AppController: ObservableObject {
         ProcessingOptions(
             enabled: isEnabled,
             removeNoise: removeNoise,
-            onlyMyVoice: onlyMyVoice && hasVoiceSample,
+            onlyMyVoice: onlyMyVoice && voiceSample != nil,
             chunkMs: chunkMs,
             outputGainDB: Float(outputGainDB))
     }
@@ -195,43 +204,45 @@ final class AppController: ObservableObject {
     }
 
     func restart() {
+        defer { startupChecked = true }
         inputs = AudioDevices.inputs()
         guard let virtualMic = AudioDevices.virtualMic() else {
-            pipeline.stop()
+            stopAudio(reason: "virtual mic driver missing")
             driverInstalled = false
             errorText = PipelineError.noVirtualMic.localizedDescription
-            log.error("not starting: virtual mic driver not found")
+            Diag.error("not starting: virtual mic driver not found")
             return
         }
         driverInstalled = true
         watchUsage(of: virtualMic.id)
 
         guard micAllowed else {
-            pipeline.stop()
+            stopAudio(reason: "microphone permission off")
             errorText = "Microphone access is off for Mac Voice Isolator."
-            log.error("not starting: microphone permission is off")
+            Diag.error("not starting: microphone permission is off")
             return
         }
         guard let input = AudioDevices.resolveInput(uid: selectedInputUID) else {
-            pipeline.stop()
+            stopAudio(reason: "no microphone")
             errorText = PipelineError.noMicrophone.localizedDescription
-            log.error("not starting: no microphone found")
+            Diag.error("not starting: no microphone found")
             return
         }
 
-        activeInputName = input.name
-        if !selectedInputUID.isEmpty, input.uid != selectedInputUID {
-            micFallbackWarning = "Your chosen microphone isn't connected. Using \(input.name) instead."
-        } else {
-            micFallbackWarning = nil
+        // Falling back to another mic is fine (Caleb, 10 Dec 2026); it only
+        // matters if your voice isn't trained on that mic (see tickMeters).
+        if input.uid != activeInputUID {
+            let fallback = !selectedInputUID.isEmpty && input.uid != selectedInputUID
+            Diag.note("mic: \(input.name)\(fallback ? " (chosen mic not connected)" : ""); voice trained on it: \(voiceSamples[input.uid] != nil ? "yes" : "no")")
         }
-        warningText = micFallbackWarning
+        activeInputName = input.name
+        activeInputUID = input.uid
+        voiceSample = voiceSamples[input.uid] != nil ? VoiceSampleStore.load(micUID: input.uid) : nil
 
         // Keep the real microphone closed until a call app listens to the
         // virtual mic (or the voice training window needs it).
         guard micNeeded(virtualMic: virtualMic.id) else {
-            if pipeline.isRunning { scheduleModelIdleDrop() }
-            pipeline.stop()
+            stopAudio(reason: "no app using the virtual mic")
             isIdle = true
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
             return
@@ -239,16 +250,28 @@ final class AppController: ObservableObject {
         isIdle = false
 
         do {
+            stopAudio(reason: "restarting")
             modelIdleWork?.cancel()
             try pipeline.start(input: input, output: virtualMic, models: models,
                                options: currentOptions, voiceSample: voiceSample)
-            activeInputName = input.name
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
-            log.notice("audio started (mic in use by another app)")
+            Diag.note("audio started on \(input.name): voice filter \(currentOptions.onlyMyVoice ? "on" : "off"), noise filter \(removeNoise ? "on" : "off"), \(chunkMs) ms, gain \(Int(outputGainDB)) dB")
         } catch {
             errorText = error.localizedDescription
-            log.error("audio failed to start: \(error.localizedDescription, privacy: .public)")
+            Diag.error("audio failed to start: \(error.localizedDescription)")
         }
+    }
+
+    /// Stops audio, logging a one-line summary of the session that just ended.
+    private func stopAudio(reason: String) {
+        guard pipeline.isRunning else { return }
+        if let s = pipeline.processor?.currentStats() {
+            let seconds = Double(s.chunks * chunkMs) / 1000
+            let avg = s.chunks > 0 ? Int(s.loadSum / Double(s.chunks) * 100) : 0
+            Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), voice filter \(s.voiceFilterDown && currentOptions.onlyMyVoice ? "DOWN" : (currentOptions.onlyMyVoice ? "on" : "off"))")
+        }
+        pipeline.stop()
+        scheduleModelIdleDrop()
     }
 
     /// Whether the real mic should be open right now. Drivers from before this
@@ -271,13 +294,11 @@ final class AppController: ObservableObject {
     private func usageChanged() {
         let needed = micNeeded()
         let users = AudioDevices.virtualMic().flatMap { AudioDevices.virtualMicUsers($0.id) }
-        log.notice("virtual mic listeners: \(users.map(String.init) ?? "unknown", privacy: .public), running: \(self.pipeline.isRunning, privacy: .public)")
+        Diag.note("apps listening to the virtual mic: \(users.map(String.init) ?? "unknown")")
         if needed && !pipeline.isRunning {
             restart()
         } else if !needed && pipeline.isRunning && !isRecording {
-            pipeline.stop()
-            log.notice("audio stopped (no app using the virtual mic)")
-            scheduleModelIdleDrop()
+            stopAudio(reason: "no app using the virtual mic")
             isIdle = true
             inputLevel = 0
             outputLevel = 0
@@ -304,7 +325,11 @@ final class AppController: ObservableObject {
         setIfChanged(\.inputLevel, Self.meterFalloff(levels.input, inputLevel))
         setIfChanged(\.outputLevel, Self.meterFalloff(levels.output, outputLevel))
         defer { menuBar.update(menuBarIcon) }
-        var warning = micFallbackWarning
+        var warning: String?
+        if isEnabled, onlyMyVoice, !activeInputUID.isEmpty, !hasVoiceSample {
+            warning = "\"Only my voice\" is on, but your voice isn't trained on \(activeInputName). "
+                + "Other voices are NOT being removed. Use Train my voice."
+        }
         if let stats = pipeline.processor?.currentStats() {
             setIfChanged(\.cpuLoad, (stats.load * 100).rounded() / 100)
             // Input ring overflowing or load above real time means audio is being dropped.
@@ -316,13 +341,17 @@ final class AppController: ObservableObject {
             if logTicks >= 75 { // about every 5 s while audio runs
                 logTicks = 0
                 let u = pipeline.underruns, o = pipeline.overflows
-                log.notice("load \(Int(stats.load * 100), privacy: .public)% dropouts +\(u &- self.lastLoggedUnderruns, privacy: .public) overflows +\(o &- self.lastLoggedOverflows, privacy: .public) chunk \(self.chunkMs, privacy: .public)ms voice \(stats.voiceFilterDown ? "DOWN" : "ok", privacy: .public)")
+                // Only log 5-second lines when something went wrong; the session
+                // summary covers the rest and keeps the log readable.
+                if u != lastLoggedUnderruns || o != lastLoggedOverflows || stats.load > 0.9 {
+                    Diag.note("last 5 s: load \(Int(stats.load * 100))%, dropouts +\(u &- lastLoggedUnderruns), overflows +\(o &- lastLoggedOverflows)")
+                }
                 lastLoggedUnderruns = u
                 lastLoggedOverflows = o
             }
             if let modelError = stats.modelError {
                 warning = modelError
-            } else if stats.voiceFilterDown {
+            } else if stats.voiceFilterDown && hasVoiceSample {
                 warning = "\"Only my voice\" is on but not filtering yet. Other voices are NOT being removed."
             } else if behindTicks >= 8 {
                 warning = "Processing can't keep up, so audio is dropping out. "
@@ -371,29 +400,93 @@ final class AppController: ObservableObject {
 
     private func finishEnrollment(_ samples: [Float]) {
         isRecording = false
+        guard let mic = pipeline.inputDevice else {
+            enrollMessage = "The microphone went away while recording. Try again."
+            return
+        }
         let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, samples.count)))
+        let peak = samples.reduce(0) { max($0, abs($1)) }
+        Diag.note(String(format: "voice training on %@: level %.1f dBFS, peak %.1f dBFS", mic.name,
+                         20 * log10(max(rms, 1e-9)), 20 * log10(max(peak, 1e-9))))
         guard rms > 0.005 else {
             enrollMessage = "That was too quiet. Move closer to the mic and try again."
+            Diag.note("voice training rejected: too quiet")
             return
         }
         do {
-            try VoiceSampleStore.save(samples)
+            try VoiceSampleStore.save(samples, mic: mic)
+            voiceSamples = VoiceSampleStore.all()
             voiceSample = samples
-            hasVoiceSample = true
             pipeline.processor?.update(voiceSample: samples)
             onlyMyVoice = true
-            enrollMessage = "Done. \"Only my voice\" is now on."
+            pushOptions()
+            enrollMessage = "Done. \"Only my voice\" is now on for \(mic.name)."
         } catch {
             enrollMessage = "Couldn't save the voice sample: \(error.localizedDescription)"
+            Diag.error("voice sample save failed: \(error.localizedDescription)")
         }
     }
 
+    /// Deletes the training for the mic in use (other mics keep theirs).
     func deleteVoiceSample() {
-        VoiceSampleStore.delete()
+        VoiceSampleStore.delete(micUID: activeInputUID)
+        Diag.note("voice training deleted for \(activeInputName)")
+        voiceSamples = VoiceSampleStore.all()
         voiceSample = nil
-        hasVoiceSample = false
-        onlyMyVoice = false
+        if voiceSamples.isEmpty { onlyMyVoice = false }
         pipeline.processor?.update(voiceSample: nil)
+        pushOptions()
+    }
+
+    // MARK: - Diagnostics report
+
+    static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+    }
+
+    /// Markdown report: setup and status, then the log (last 400 lines, or all).
+    func diagnosticsReport(fullLog: Bool) -> String {
+        func sysctl(_ name: String) -> String {
+            var size = 0
+            sysctlbyname(name, nil, &size, nil, 0)
+            var buf = [CChar](repeating: 0, count: max(size, 1))
+            sysctlbyname(name, &buf, &size, nil, 0)
+            return String(cString: buf)
+        }
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        let trained = voiceSamples.values.sorted { $0.micName < $1.micName }
+            .map { "  - \($0.micName): trained \(df.string(from: $0.trainedAt))" }
+        let stats = pipeline.processor?.currentStats()
+        var lines = [
+            "# Mac Voice Isolator diagnostics",
+            "",
+            "Generated \(df.string(from: Date())). Local only: no audio, no device serial numbers.",
+            "",
+            "## Setup",
+            "- App \(Self.appVersion), macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion), \(sysctl("hw.model")), \(sysctl("machdep.cpu.brand_string"))",
+            "- Processing: \(isEnabled ? "on" : "off"); Only my voice: \(onlyMyVoice ? "on" : "off"); Remove background noise: \(removeNoise ? "on" : "off")",
+            "- Latency \(chunkMs) ms, output gain \(Int(outputGainDB)) dB, voice model threads \(ModelCache.voiceThreads), launch at login \(launchAtLogin ? "on" : "off")",
+            "- Chosen mic: \(selectedInputUID.isEmpty ? "System default" : (inputs.first { $0.uid == selectedInputUID }?.name ?? "not connected"))",
+            "- Mics available: \(inputs.map(\.name).joined(separator: ", "))",
+            "- Voice trained on:",
+        ] + (trained.isEmpty ? ["  - none"] : trained) + [
+            "",
+            "## Status now",
+            "- Mic in use: \(activeInputName.isEmpty ? "none" : activeInputName) (trained: \(hasVoiceSample ? "yes" : "no"))",
+            "- Audio: \(pipeline.isRunning ? "running" : (isIdle ? "idle, waiting for an app to use the virtual mic" : "stopped"))",
+            "- Driver installed: \(driverInstalled ? "yes" : "no"); mic permission: \(micAllowed ? "yes" : "no"); models in app: \(modelsFound ? "yes" : "no")",
+            "- Error: \(errorText ?? "none")",
+            "- Warning: \(warningText ?? "none")",
+        ]
+        if let stats {
+            lines.append("- Load \(Int(stats.load * 100))% of real time, dropouts \(pipeline.underruns), overflows \(pipeline.overflows)")
+        }
+        lines.append("- Threads by priority: \(ModelCache.describeThreads())")
+        lines += ["", fullLog ? "## Full log" : "## Log (last 400 lines)", "", "```text",
+                  Diag.readLog(lastLines: fullLog ? nil : 400), "```", ""]
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Settings
@@ -420,36 +513,90 @@ final class AppController: ObservableObject {
     }
 }
 
+struct MenuBarIconState: Equatable {
+    var name: String
+    var alert: Bool
+}
+
 @MainActor
 final class MenuBarIconModel: ObservableObject {
-    @Published private(set) var name = "waveform.circle"
-    func update(_ newName: String) {
-        if newName != name { name = newName }
+    @Published private(set) var state = MenuBarIconState(name: "waveform.circle", alert: false)
+    func update(_ newState: MenuBarIconState) {
+        if newState != state { state = newState }
     }
 }
 
-/// The enrolled voice, kept locally as raw 48 kHz float samples.
+struct VoiceSampleInfo: Codable, Equatable {
+    var micName: String
+    var trainedAt: Date
+}
+
+/// The enrolled voice, one recording per microphone, kept locally as raw 48 kHz
+/// float samples (owner-only files). Which mic each belongs to is kept in
+/// UserDefaults ("voiceSamples", keyed by the mic's CoreAudio UID).
 enum VoiceSampleStore {
-    static var url: URL {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("VoiceIsolator", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("voice-sample-48k.f32")
+    private static let indexKey = "voiceSamples"
+    private static var dir: URL { Diag.directory }
+    private static var legacyURL: URL { dir.appendingPathComponent("voice-sample-48k.f32") }
+
+    /// Stable file name per mic UID (FNV-1a 64), so the UID itself isn't a path.
+    static func url(micUID: String) -> URL {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in micUID.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+        return dir.appendingPathComponent(String(format: "voice-sample-48k-%016llx.f32", hash))
     }
 
-    static func load() -> [Float]? {
-        guard let data = try? Data(contentsOf: url), data.count >= 4 * 48000 * 3 else { return nil }
+    static func all() -> [String: VoiceSampleInfo] {
+        guard let data = UserDefaults.standard.data(forKey: indexKey),
+              let index = try? JSONDecoder().decode([String: VoiceSampleInfo].self, from: data)
+        else { return [:] }
+        return index.filter { FileManager.default.fileExists(atPath: url(micUID: $0.key).path) }
+    }
+
+    private static func writeIndex(_ index: [String: VoiceSampleInfo]) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(index), forKey: indexKey)
+    }
+
+    static func load(micUID: String) -> [Float]? {
+        guard let data = try? Data(contentsOf: url(micUID: micUID)), data.count >= 4 * 48000 * 3 else { return nil }
         return data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
     }
 
-    static func save(_ samples: [Float]) throws {
+    static func save(_ samples: [Float], mic: AudioDevice) throws {
+        let file = url(micUID: mic.uid)
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
-        try data.write(to: url, options: .atomic)
+        try data.write(to: file, options: .atomic)
         // Owner-only: this is a recording of your voice.
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        var index = all()
+        index[mic.uid] = VoiceSampleInfo(micName: mic.name, trainedAt: Date())
+        writeIndex(index)
     }
 
-    static func delete() {
-        try? FileManager.default.removeItem(at: url)
+    static func delete(micUID: String) {
+        try? FileManager.default.removeItem(at: url(micUID: micUID))
+        var index = all()
+        index[micUID] = nil
+        writeIndex(index)
     }
+
+    /// Upstream kept one sample for whatever mic was in use. Assign it to the
+    /// chosen mic (best guess at the one it was recorded on).
+    static func migrateLegacy(toMic mic: AudioDevice?) {
+        guard FileManager.default.fileExists(atPath: legacyURL.path), let mic else { return }
+        var index = all()
+        guard index[mic.uid] == nil else { return }
+        do {
+            try FileManager.default.moveItem(at: legacyURL, to: url(micUID: mic.uid))
+            index[mic.uid] = VoiceSampleInfo(micName: mic.name, trainedAt: Date())
+            writeIndex(index)
+            Diag.note("moved the old single voice sample to \(mic.name)")
+        } catch {
+            Diag.error("couldn't move the old voice sample: \(error.localizedDescription)")
+        }
+    }
+}
+
+extension String {
+    func ifEmpty(_ fallback: String) -> String { isEmpty ? fallback : self }
 }

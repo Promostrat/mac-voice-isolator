@@ -4,6 +4,23 @@ Upstream: https://github.com/ilirhushi/mac-voice-isolator (remote `upstream`, fe
 Baseline: tag `baseline-upstream-v1.1.0` (upstream `18fa327`). Fork version lives in `VERSION`.
 The driver is unchanged from upstream; every change below is in the app or the scripts.
 
+## 1.1.2 (10 Dec 2026)
+
+- **Voice training per microphone** (Caleb's design). Each mic keeps its own recording; switching to
+  a mic with no training is fine unless "Only my voice" is on, in which case the icon turns red and
+  the panel says to train that mic. Falling back to another mic is no longer a warning on its own.
+  Upstream's single sample is moved to the chosen mic on first launch.
+- **Red icon instead of a hazard symbol:** the usual icon, drawn red, whenever something needs you.
+  Warnings in the panel are red too.
+- **Diagnostics in Settings:** Copy diagnostics, Save diagnostics... and Save full log... (Markdown):
+  setup, current status, which mics are trained, and the log. The log is a local file
+  (`~/Library/Application Support/VoiceIsolator/diagnostics.log`, owner-only, 2 MB then one rotation)
+  so it survives restarts. Each dictation gets a one-line session summary (length, mic, first-audio
+  delay, average and worst load, slow chunks, dropouts, filter state); 5-second lines only appear when
+  something went wrong. Voice training logs its level and peak, to judge mic gain.
+- The thread-priority raise is now known not to reach ONNX Runtime's workers (they aren't plain
+  threads); kept only until the log review, then removed or replaced.
+
 ## 1.1.1 (10 Dec 2026)
 
 - **Models stay loaded between uses** (`ModelCache` in `Processor.swift`). The app closes the real
