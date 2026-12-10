@@ -9,9 +9,18 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 - **State right now:** v1.2.0 installed on the MacBook Pro: replay report and voice gates; "Only my voice" now defaults
   to the Speaker gate (0 colleague words leaked on the synthetic replay, ~20% of a core while talking, ~0.3% idle).
   Caleb trained his voice on the Hollyland (level −44 dBFS, low but valid).
-- **The next step:** Caleb switches Raycast back to Voice Isolator Microphone, dictates, and creates a replay report
-  at 2:00 of collected audio; then review it together and set the default mode from his real numbers.
-- **Waiting on Caleb:** enrolment, the Raycast mic choice, and a ~2 min raw office recording for the bench.
+- **First replay report (10 Dec, on his Desktop, "Mac Voice Isolator replay report 2026-12-10 1730"):** the audio was
+  office background from the stuck-listener session, a mix of Caleb and two colleagues who also dictate a lot (Caleb's
+  words). Key finding: the voice match can't tell them apart. One continuous sentence was split across "you" and
+  "others"; similarities were 0.19 to 0.58 around a 0.45 threshold. So the report's labels, leaked-word counts and
+  "best setting" advice are unreliable. Speaker gate output kept fragments of that speech and dropped others. Level
+  gate passed almost everything (all stretches −41 to −48 dBFS, near his trained −45, so level can't separate them
+  either). Input level is low (peaks −28 dBFS).
+- **The next step (next week, Caleb is away until then):** (1) the driver hides Voice Isolator Microphone when the app
+  isn't running; (2) the report warns when the voice match can't separate the speakers, and doesn't give advice then;
+  (3) Caleb turns the Hollyland gain up and retrains; (4) a recording where Caleb marks which parts are his, to judge
+  the voice match against the truth.
+- **Waiting on Caleb:** next week's session; listening to `raw-audio.wav` to say which parts are his, if he wants to.
 
 ## The brief (current)
 - Goal: adopt the app as a locally managed fork and validate "Only my voice" for Raycast dictation. Adoption and
@@ -24,6 +33,10 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 - Quality bar: colleagues suppressed in long pauses without clipping the start or end of his words.
 
 ### Changes to the brief
+- 2026-12-10 **Hide the virtual mic when the app isn't running** (Caleb: "if the app's not open, nothing can be listening
+  to it"). Quitting the app left Voice Isolator Microphone visible, so apps kept reading silence from it. Needs a
+  driver change (first one; upstream-compat cost accepted for this) and a driver reinstall. Next priority, next week.
+- 2026-12-10 **Busy-Mac step-down** parked in `docs/ideas.md`; build only if a report shows the gate falling behind.
 - 2026-12-10 **Cheaper gate approaches instead of always-on separation** (Caleb: "we'll just go with the cheaper
   approaches", after the Neural Engine route proved unworkable). Open to a rebuild or other models on evidence.
 - 2026-12-10 **Replay report in the app** (Caleb's design: rolling 2 min of dictation, button at 2:00, raw audio on
@@ -48,11 +61,13 @@ Last audited: v1.2.0 · 2026-12-10 · adoption session (Claude Opus 5.5, MacBook
 ### Blocked
 - Real-voice validation — needs Caleb's enrolment and office use — since 2026-12-10
 ### Still to build
-1. **Next:** replay bench (CLI, uses the app's own processing code): colleague bleed in pauses, onset/tail clipping,
-   level, leaked words via on-device transcription. Built only after Caleb's go, which he gave on 10 Dec.
-2. At the log review: remove the worker-thread raise (it can't reach ONNX Runtime's workers) or replace it.
-3. Refactor the processing core around the mode his replay report picks (see docs/ideas.md).
-3. Mac mini install (same steps; needs its own password step).
+1. **Next:** driver hides the virtual mic while the app isn't running (crash-safe: the driver must notice the app is
+   gone, not rely on a quit message). Then the report's speaker-separation warning. Also: dictation during a report
+   run is wiped with the reset (clear only the audio the report used).
+2. Reconsider the default mode: the Speaker gate is unproven on his real voice (first report: voice match unreliable).
+3. At the log review: remove the worker-thread raise (it can't reach ONNX Runtime's workers) or replace it.
+4. Refactor the processing core around the mode his replay report picks (see docs/ideas.md).
+5. Mac mini install (same steps; needs its own password step).
 ### Later / ideas parked
 - See `docs/ideas.md` ("Check my setup" in the app, level gate).
 
@@ -97,6 +112,8 @@ Git-ignored and recreated by `scripts/fetch-deps.sh`: `Vendor/`, `App/Vendor/`, 
 - If Voice Isolator Microphone becomes the system default input, pick the Hollyland explicitly in the app.
 
 ## Recent sessions
+- 2026-12-10 (evening): first real replay report (747 s on a very busy Mac); voice match unreliable on office audio;
+  Caleb asked for the virtual mic to disappear when the app isn't running. Paused until next week.
 - 2026-12-10 (v1.2.0): replay report (two builders), Neural Engine research (no), voice gates (builder), Speaker
   gate default, phantom listener found and worked around, Raycast is not the culprit (it reads the Hollyland).
 - 2026-12-10 (v1.1.2): per-mic training, red icon, diagnostics export; tested migration, filter on, red state on an
