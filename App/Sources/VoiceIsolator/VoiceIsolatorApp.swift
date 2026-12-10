@@ -152,6 +152,10 @@ struct MenuView: View {
             Label(error, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange).font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
+        } else if let warning = c.warningText {
+            Label(warning, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange).font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
         } else if c.isIdle {
             VStack(alignment: .leading, spacing: 2) {
                 Label("Ready. Mic is off.", systemImage: "moon.zzz.fill")
@@ -192,6 +196,10 @@ struct SettingsView: View {
                     .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
             }
             Toggle("Launch at login", isOn: $c.launchAtLogin)
+            LabeledContent("Version") {
+                Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?")
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 420)

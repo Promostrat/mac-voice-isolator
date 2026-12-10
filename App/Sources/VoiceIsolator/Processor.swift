@@ -31,6 +31,61 @@ struct ModelFiles {
     }
 }
 
+/// Keeps loaded models alive between pipeline runs. The app closes the real mic
+/// whenever no app listens to the virtual mic, so without this every Raycast
+/// dictation or call start would reload VoxLock (~0.9 s on an M1 Pro) and lose
+/// the first words. Only one Processor runs at a time; it checks the models out
+/// while it runs and checks them back in when it stops. (Promostrat fork.)
+final class ModelCache {
+    /// VoxLock needs several threads to run in real time: on an M1 Pro, one
+    /// thread takes 140% of real time at 40 ms, four take about 60%.
+    static let voiceThreads = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+
+    private let lock = NSLock()
+    private var noise: StreamingDenoiser?
+    private var voice: StreamingDenoiser?
+    private var preloading = false
+
+    func checkout() -> (noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let taken = (noise, voice)
+        noise = nil
+        voice = nil
+        return taken
+    }
+
+    func checkin(noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
+        noise?.reset()
+        voice?.reset()
+        lock.lock()
+        if self.noise == nil { self.noise = noise }
+        if self.voice == nil { self.voice = voice }
+        lock.unlock()
+    }
+
+    /// Loads the wanted models in the background if they aren't loaded yet.
+    func preload(models: ModelFiles?, noise wantNoise: Bool, voice wantVoice: Bool) {
+        guard let models, wantNoise || wantVoice else { return }
+        lock.lock()
+        let needNoise = wantNoise && noise == nil
+        let needVoice = wantVoice && voice == nil
+        let start = (needNoise || needVoice) && !preloading
+        if start { preloading = true }
+        lock.unlock()
+        guard start else { return }
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
+            let n = needNoise ? StreamingDenoiser.noiseSuppressor(model: models.noise) : nil
+            let v = needVoice ? StreamingDenoiser.voiceIsolator(
+                enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: Self.voiceThreads) : nil
+            checkin(noise: n, voice: v)
+            lock.lock()
+            preloading = false
+            lock.unlock()
+        }
+    }
+}
+
 /// Runs the AI models on a dedicated thread between the two realtime callbacks:
 /// mic ring (device rate) -> 48 kHz -> [DPDFNet] -> [VoxLock -> 48 kHz] -> out ring.
 final class Processor {
@@ -39,11 +94,14 @@ final class Processor {
     struct Stats {
         var load: Double = 0         // processing time / audio time
         var modelError: String?
+        /// Set while the voice filter is switched on but not filtering.
+        var voiceFilterDown = false
     }
 
     private let io: UnsafeMutablePointer<vi_io>
     private let inputRate: Double
     private let models: ModelFiles?
+    private let cache: ModelCache
 
     private let lock = NSLock()
     private var options = ProcessingOptions()
@@ -62,10 +120,11 @@ final class Processor {
     private var captureCompletion: (([Float]) -> Void)?
     private var captureProgress: ((Double) -> Void)?
 
-    init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?) {
+    init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?, cache: ModelCache) {
         self.io = io
         self.inputRate = inputRate
         self.models = models
+        self.cache = cache
     }
 
     func update(options newValue: ProcessingOptions) {
@@ -142,9 +201,15 @@ final class Processor {
             inputRate == Double(Self.rate) ? nil : StreamResampler(from: inputRate, to: Double(Self.rate))
         var upsampler: StreamResampler?
 
-        var noise: StreamingDenoiser?
-        var voice: StreamingDenoiser?
+        let cached = cache.checkout()
+        var noise: StreamingDenoiser? = cached.noise
+        var voice: StreamingDenoiser? = cached.voice
+        defer { cache.checkin(noise: noise, voice: voice) }
         var voiceReady = false
+        var voiceError: String?
+        if let v = voice {
+            upsampler = StreamResampler(from: Double(v.modelSampleRate), to: Double(Self.rate))
+        }
 
         var opts = ProcessingOptions()
         var seenOptions = -1
@@ -182,19 +247,23 @@ final class Processor {
                 if o.enabled, o.onlyMyVoice, voice == nil {
                     if let m = models,
                        let d = StreamingDenoiser.voiceIsolator(
-                           enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: o.chunkMs < 40 ? 2 : 1) {
+                           enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: ModelCache.voiceThreads) {
                         voice = d
                         upsampler = StreamResampler(from: Double(d.modelSampleRate), to: Double(Self.rate))
                         seenVoice = -1 // force sample upload below
                     } else {
-                        error = "Voice model could not be loaded."
+                        voiceError = "The voice model could not be loaded, so other voices are NOT being removed."
                     }
                 }
                 if vv != seenVoice, let v = voice {
                     if let vs, v.setVoiceSample(vs, sampleRate: Self.rate) {
                         voiceReady = true
+                        voiceError = nil
                     } else {
                         voiceReady = false
+                        if vs != nil {
+                            voiceError = "Your voice sample could not be loaded, so other voices are NOT being removed. Retrain your voice."
+                        }
                     }
                     upsampler?.reset()
                 }
@@ -207,7 +276,8 @@ final class Processor {
                 seenOptions = ov
                 seenVoice = vv
                 lock.lock()
-                stats.modelError = error
+                stats.modelError = error ?? (o.enabled && o.onlyMyVoice ? voiceError : nil)
+                stats.voiceFilterDown = o.enabled && o.onlyMyVoice && !voiceReady
                 lock.unlock()
             }
 

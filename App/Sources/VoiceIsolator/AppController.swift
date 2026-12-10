@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import OSLog
 import ServiceManagement
 import SwiftUI
 
@@ -24,6 +25,19 @@ final class AppController: ObservableObject {
     @Published private(set) var micAllowed = true
     @Published private(set) var modelsFound = true
     @Published private(set) var errorText: String?
+    /// Problems while audio is flowing: the voice filter not filtering, processing
+    /// falling behind, or the chosen mic missing. Recomputed live, so it clears
+    /// itself once the problem goes away. (Promostrat fork.)
+    @Published private(set) var warningText: String?
+    private var micFallbackWarning: String?
+    private var lastOverflows: UInt32 = 0
+    private var behindTicks = 0
+    private var logTicks = 0
+    private var lastLoggedUnderruns: UInt32 = 0
+    private var lastLoggedOverflows: UInt32 = 0
+    /// Local diagnostics only (macOS unified log). Read with:
+    /// log show --last 10m --predicate 'subsystem == "agency.prompt-digital.VoiceIsolator"'
+    private let log = Logger(subsystem: "agency.prompt-digital.VoiceIsolator", category: "audio")
     @Published private(set) var inputLevel: Float = 0
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
@@ -55,7 +69,7 @@ final class AppController: ObservableObject {
 
     var menuBarIcon: String {
         if !isEnabled { return "mic.slash" }
-        if errorText != nil || !driverInstalled { return "exclamationmark.triangle" }
+        if errorText != nil || warningText != nil || !driverInstalled { return "exclamationmark.triangle" }
         if isIdle { return "waveform.circle" }
         return onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill"
     }
@@ -84,7 +98,16 @@ final class AppController: ObservableObject {
             Task { @MainActor in self?.tickMeters() }
         }
 
+        preloadModels()
         Task { await requestMicAccess() }
+    }
+
+    /// Loads the models now, so the first dictation doesn't wait ~1 s for them.
+    private func preloadModels() {
+        pipeline.modelCache.preload(
+            models: models,
+            noise: isEnabled && removeNoise,
+            voice: isEnabled && onlyMyVoice && hasVoiceSample)
     }
 
     // MARK: - Mic permission
@@ -120,6 +143,7 @@ final class AppController: ObservableObject {
 
     private func pushOptions() {
         pipeline.processor?.update(options: currentOptions)
+        if !pipeline.isRunning { preloadModels() }
     }
 
     private func devicesChanged() {
@@ -165,6 +189,12 @@ final class AppController: ObservableObject {
         }
 
         activeInputName = input.name
+        if !selectedInputUID.isEmpty, input.uid != selectedInputUID {
+            micFallbackWarning = "Your chosen microphone isn't connected. Using \(input.name) instead."
+        } else {
+            micFallbackWarning = nil
+        }
+        warningText = micFallbackWarning
 
         // Keep the real microphone closed until a call app listens to the
         // virtual mic (or the voice training window needs it).
@@ -232,12 +262,37 @@ final class AppController: ObservableObject {
         // Smooth falloff for the meters.
         inputLevel = max(levels.input, inputLevel * 0.8)
         outputLevel = max(levels.output, outputLevel * 0.8)
+        var warning = micFallbackWarning
         if let stats = pipeline.processor?.currentStats() {
             cpuLoad = stats.load
-            if let modelError = stats.modelError, errorText == nil {
-                errorText = modelError
+            // Input ring overflowing or load above real time means audio is being dropped.
+            let overflows = pipeline.overflows
+            let behind = stats.load > 1.0 || overflows != lastOverflows
+            lastOverflows = overflows
+            behindTicks = behind ? min(behindTicks + 1, 30) : max(behindTicks - 1, 0)
+            logTicks += 1
+            if logTicks >= 75 { // about every 5 s while audio runs
+                logTicks = 0
+                let u = pipeline.underruns, o = pipeline.overflows
+                log.notice("load \(Int(stats.load * 100), privacy: .public)% dropouts +\(u &- self.lastLoggedUnderruns, privacy: .public) overflows +\(o &- self.lastLoggedOverflows, privacy: .public) chunk \(self.chunkMs, privacy: .public)ms voice \(stats.voiceFilterDown ? "DOWN" : "ok", privacy: .public)")
+                lastLoggedUnderruns = u
+                lastLoggedOverflows = o
             }
+            if let modelError = stats.modelError {
+                warning = modelError
+            } else if stats.voiceFilterDown {
+                warning = "\"Only my voice\" is on but not filtering yet. Other voices are NOT being removed."
+            } else if behindTicks >= 8 {
+                warning = String(format: "Processing can't keep up (%.0f%% of real time), so audio is dropping out. "
+                                 + "Try Latency: Lowest CPU in Settings, or close heavy apps.", stats.load * 100)
+            }
+        } else {
+            behindTicks = 0
+            logTicks = 0
+            lastLoggedUnderruns = 0
+            lastLoggedOverflows = 0
         }
+        if warning != warningText { warningText = warning }
     }
 
     // MARK: - Voice enrollment
@@ -331,6 +386,8 @@ enum VoiceSampleStore {
     static func save(_ samples: [Float]) throws {
         let data = samples.withUnsafeBufferPointer { Data(buffer: $0) }
         try data.write(to: url, options: .atomic)
+        // Owner-only: this is a recording of your voice.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     static func delete() {

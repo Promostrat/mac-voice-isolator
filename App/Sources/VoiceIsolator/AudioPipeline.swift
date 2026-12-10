@@ -25,6 +25,8 @@ final class AudioPipeline {
     private var outputUnit: AudioUnit?
     private(set) var processor: Processor?
     private(set) var inputDevice: AudioDevice?
+    /// Loaded models, kept across start/stop so a new dictation starts at once.
+    let modelCache = ModelCache()
 
     init() {
         // ~1.3 s of headroom in each ring; at most 8192 frames per mic callback.
@@ -47,7 +49,7 @@ final class AudioPipeline {
             let inRate = try makeInputUnit(device: input.id)
             try makeOutputUnit(device: output.id)
 
-            let processor = Processor(io: io, inputRate: inRate, models: models)
+            let processor = Processor(io: io, inputRate: inRate, models: models, cache: modelCache)
             processor.update(options: options)
             processor.update(voiceSample: voiceSample)
             processor.start()
@@ -86,6 +88,7 @@ final class AudioPipeline {
     }
 
     var underruns: UInt32 { io.pointee.underruns }
+    var overflows: UInt32 { io.pointee.overflows }
 
     // MARK: - AUHAL setup
 

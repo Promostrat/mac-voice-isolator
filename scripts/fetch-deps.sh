@@ -13,6 +13,7 @@ SHERPA_SHA="02d0059b66a8fcd20d711962943b37b59b499536077e6c3a42bb64c3d750455f"
 MODELS_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models"
 DPDFNET_SHA="0b399f8a58dc4d70d8cd97541f5c39869406145193b957d00a03b66070944928"
 VOXLOCK_SHA="bcb947f9e8676d3e963f6048b0088505c84f0843bfdc88cb26dde3264d81570b"
+ASPL_COMMIT="47f688ed6bb637ab8b7f4b36864734b2b1f69b6b"  # libASPL v3.1.2; a tag can be moved, a commit can't
 
 TMP="$ROOT/.downloads"
 mkdir -p "$TMP"
@@ -33,6 +34,8 @@ if [[ ! -f Vendor/libASPL/include/aspl/Driver.hpp ]]; then
   mkdir -p Vendor
   git clone --quiet --depth 1 --branch v3.1.2 https://github.com/gavv/libASPL.git Vendor/libASPL
 fi
+[[ "$(git -C Vendor/libASPL rev-parse HEAD)" == "$ASPL_COMMIT" ]] || {
+  echo "libASPL is not at the pinned commit $ASPL_COMMIT. Delete Vendor/libASPL and retry."; exit 1; }
 
 # sherpa-onnx static libraries
 if [[ ! -f App/Vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.a ]]; then
