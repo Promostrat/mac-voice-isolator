@@ -79,6 +79,8 @@ To remove everything: `scripts/uninstall.sh`.
 
 The power switch at the top turns processing off; the virtual mic then passes your real mic through unchanged, so call apps keep working.
 
+In this fork (1.3.0+) Voice Isolator Microphone only exists while the app is running: quit it (or if it crashes) and the mic disappears within a few seconds, so apps fall back to their next microphone instead of recording silence.
+
 ## Limits
 
 - "Only my voice" works at 16 kHz (the VoxLock model's rate), which is the same as most call apps send. Noise removal alone keeps the full 48 kHz band.

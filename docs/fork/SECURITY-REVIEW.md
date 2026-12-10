@@ -51,3 +51,12 @@ from macOS `say`), M1 Pro under normal working load.
 5. **Configuration trap:** Raycast is set to use the system default input. If you make Voice
    Isolator Microphone the system default, the app's "System default" source would fall back to the
    built-in mic, so the Hollyland must be picked explicitly in the app.
+
+## Addendum: 1.3.0 driver change (10 Dec 2026)
+
+The driver gained two settable custom properties on its plugin object (`'viHb'` ping, `'viBy'`
+goodbye) and one ordinary worker thread that adds or removes the device. Any local process can set
+them; the worst it can do is keep the virtual mic visible or hide it for a few seconds (no data,
+no code path, values ignored). Nothing was added to the realtime audio path. An adversarial review
+(ThreadSanitizer and a concurrent stress run against the built driver, lock order checked in libASPL
+v3.1.2) found no Critical issues; its fixes are in. Still no file, network or process calls.

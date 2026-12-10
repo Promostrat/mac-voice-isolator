@@ -105,3 +105,11 @@ Test without the app: compile the engine with `Denoisers.swift`, `Processor.swif
 `ModelFiles`/`ModelCache`) and the static libs, as the scratchpad bench does, and run it on a
 synthetic scene (macOS `say` voices: one as "you" plus a quieter colleague). The report must show
 the colleague removed in pauses, the "you" segments labelled correctly, and leaked words counted.
+
+## Changes in 1.3.0 (10 Dec 2026)
+- The speaker threshold is personal (`VoiceProfile.personalThreshold`: 10th percentile of his own
+  training windows minus 0.10, clamped 0.35–0.45) instead of the fixed 0.45 above; the report prints it
+  and the training quality score.
+- Separability warning: when the voice match can't separate speakers, the report says so at the top,
+  marks word columns unreliable and gives no best setting.
+- A finished report removes only the audio it used; dictation recorded during the run is kept.
