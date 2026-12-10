@@ -62,6 +62,24 @@ final class AppController: ObservableObject {
     @Published private(set) var recordProgress: Double = 0
     @Published var enrollMessage: String?
 
+    // Replay report (Promostrat fork, Caleb 10 Dec 2026). Changes only when a
+    // session ends or a report runs, so an idle app never redraws for these.
+    /// Whole seconds of raw dictation audio collected (0...120).
+    @Published private(set) var replayCollectedSeconds = 0
+    /// The mic the collected audio came from.
+    @Published private(set) var replayMicName = ""
+    @Published private(set) var replayRunning = false
+    @Published private(set) var replayProgress: Double = 0
+    @Published private(set) var replayLabel = ""
+    /// Result of the last run (saved, cancelled or what went wrong).
+    @Published private(set) var replayMessage: String?
+    /// Optional replay models that aren't installed, in plain words.
+    @Published private(set) var replayMissingModels: [String] = []
+    var replayReady: Bool { replayCollectedSeconds >= RawCaptureStore.seconds && !replayRunning }
+    private var replayCancel: ReplayCancelFlag?
+    private let rawStore = RawCaptureStore.shared
+    private var terminateObserver: NSObjectProtocol?
+
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled {
         didSet { setLaunchAtLogin(launchAtLogin) }
     }
@@ -85,13 +103,11 @@ final class AppController: ObservableObject {
 
     /// The usual icon, drawn red when something needs attention (Caleb: a red
     /// version of the regular icon, so it's clear which app it is).
+    /// Always the same icon (Caleb, 10 Dec 2026: icon changes "kill me"), drawn
+    /// red when something needs attention.
     var menuBarIcon: MenuBarIconState {
-        if !isEnabled { return MenuBarIconState(name: "mic.slash", alert: false) }
-        let alert = startupChecked && (errorText != nil || warningText != nil || !driverInstalled)
-        let name: String
-        if isIdle { name = "waveform.circle" }
-        else { name = onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill" }
-        return MenuBarIconState(name: name, alert: alert)
+        let alert = isEnabled && startupChecked && (errorText != nil || warningText != nil || !driverInstalled)
+        return MenuBarIconState(name: "waveform.circle", alert: alert)
     }
 
     init() {
@@ -112,6 +128,14 @@ final class AppController: ObservableObject {
             ? AudioDevices.resolveInput(uid: "") : AudioDevices.inputs().first { $0.uid == selectedInputUID })
         voiceSamples = VoiceSampleStore.all()
         Diag.note("app \(Self.appVersion) launched; voice trained on: \(voiceSamples.values.map(\.micName).sorted().joined(separator: ", ").ifEmpty("no mics"))")
+
+        applyRawCaptureInfo(rawStore.info())
+        // Keep the current session's audio when the app quits mid-dictation.
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.saveRawAudioBeforeQuit() }
+        }
 
         watcher = AudioDeviceWatcher { [weak self] in
             Task { @MainActor in self?.devicesChanged() }
@@ -270,8 +294,38 @@ final class AppController: ObservableObject {
             let avg = s.chunks > 0 ? Int(s.loadSum / Double(s.chunks) * 100) : 0
             Diag.note("session ended (\(reason)): \(String(format: "%.1f", seconds)) s on \(activeInputName), first audio after \(s.firstAudioMs.map { "\($0) ms" } ?? "never"), load avg \(avg)% worst \(Int(s.maxChunkLoad * 100))%, slow chunks \(s.slowChunks), dropouts \(pipeline.underruns), overflows \(pipeline.overflows), voice filter \(s.voiceFilterDown && currentOptions.onlyMyVoice ? "DOWN" : (currentOptions.onlyMyVoice ? "on" : "off"))")
         }
+        let processor = pipeline.processor
+        let mic = pipeline.inputDevice
         pipeline.stop()
+        if let processor, let mic {
+            collectRawAudio(processor.takeRawAudio(), mic: mic)
+        }
         scheduleModelIdleDrop()
+    }
+
+    // MARK: - Replay report: collecting audio
+
+    /// Merges a finished session's raw audio into the on-disk store, off the main thread.
+    private func collectRawAudio(_ samples: [Float], mic: AudioDevice) {
+        guard !samples.isEmpty else { return }
+        let store = rawStore
+        store.queue.async { [weak self] in
+            let info = store.merge(samples, micUID: mic.uid, micName: mic.name)
+            Task { @MainActor in self?.applyRawCaptureInfo(info) }
+        }
+    }
+
+    /// Publishes the collected amount, only when the shown values change.
+    private func applyRawCaptureInfo(_ info: RawCaptureInfo?) {
+        let seconds = min(RawCaptureStore.seconds, Int((info?.seconds ?? 0) + 0.001))
+        setIfChanged(\.replayCollectedSeconds, seconds)
+        setIfChanged(\.replayMicName, seconds > 0 ? (info?.micName ?? "") : "")
+    }
+
+    /// On quit, end the session so its audio is merged, and wait for the write.
+    private func saveRawAudioBeforeQuit() {
+        stopAudio(reason: "app quitting")
+        rawStore.queue.sync {}
     }
 
     /// Whether the real mic should be open right now. Drivers from before this
@@ -438,6 +492,143 @@ final class AppController: ObservableObject {
         pushOptions()
     }
 
+    // MARK: - Replay report: running it
+
+    /// Which optional replay models are missing (checked when Settings opens).
+    func refreshReplayModelStatus() {
+        let status = ReplayEngine.modelStatus()
+        var missing: [String] = []
+        if !status.transcription { missing.append("word counting (Parakeet)") }
+        if !status.speechDetector { missing.append("speech detection (Silero VAD)") }
+        if !status.speakerMatch { missing.append("speaker recognition") }
+        setIfChanged(\.replayMissingModels, missing)
+    }
+
+    /// Replays the collected 2 minutes and saves report.md and raw-audio.wav
+    /// into `folder` (created here). Heavy work runs off the main thread; the
+    /// collected audio is cleared only after both files are written.
+    func startReplayReport(folder: URL) {
+        guard replayReady else { return }
+        guard let models else {
+            replayMessage = "The app's AI models are missing, so a replay report can't run."
+            Diag.error("replay report not started: app models missing")
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        } catch {
+            replayMessage = "Couldn't create the report folder."
+            Diag.error("replay report not started: couldn't create the folder (error \((error as NSError).code))")
+            return
+        }
+        let cancel = ReplayCancelFlag()
+        replayCancel = cancel
+        replayRunning = true
+        replayProgress = 0
+        replayLabel = "Reading the collected audio..."
+        replayMessage = nil
+        let started = Date()
+        let settings = ReplaySettings(chunkMs: chunkMs, removeNoise: removeNoise,
+                                      onlyMyVoice: onlyMyVoice, outputGainDB: Float(outputGainDB))
+        Diag.note("replay report started")
+
+        // Progress from the engine, forwarded to the UI only when it visibly changes.
+        let relay = ReplayProgressRelay { [weak self] fraction, label in
+            Task { @MainActor in
+                guard let self, self.replayRunning else { return }
+                self.setIfChanged(\.replayProgress, fraction)
+                self.setIfChanged(\.replayLabel, label)
+            }
+        }
+        // Back on the main thread once the engine is done (or the audio can't be read).
+        let finish: @Sendable (ReplayOutcome, [Int16]) -> Void = { [weak self] outcome, raw in
+            Task { @MainActor in self?.finishReplay(outcome, folder: folder, started: started, raw: raw) }
+        }
+        let store = rawStore
+        store.queue.async {
+            guard let stored = store.load() else {
+                finish(.failed("The collected audio couldn't be read. It has been cleared; dictate for 2 more minutes and try again."), [])
+                return
+            }
+            let voice = VoiceSampleStore.load(micUID: stored.info.micUID)
+            DispatchQueue.global(qos: .utility).async {
+                let input = ReplayInput(raw48k: stored.samples.map(RawCaptureStore.float),
+                                        micName: stored.info.micName, voiceSample48k: voice,
+                                        current: settings, models: models)
+                let markdown = ReplayEngine.run(input, progress: relay.send, isCancelled: { cancel.isSet })
+                finish(markdown.map { .finished($0) } ?? .cancelled, stored.samples)
+            }
+        }
+    }
+
+    func cancelReplayReport() {
+        guard replayRunning else { return }
+        replayCancel?.set()
+        replayLabel = "Cancelling..."
+    }
+
+    private enum ReplayOutcome: Sendable {
+        case finished(String)
+        case cancelled
+        case failed(String)
+    }
+
+    private func finishReplay(_ outcome: ReplayOutcome, folder: URL, started: Date, raw: [Int16]) {
+        func end(_ message: String) {
+            replayRunning = false
+            replayCancel = nil
+            replayProgress = 0
+            replayLabel = ""
+            replayMessage = message
+        }
+        switch outcome {
+        case .cancelled:
+            Diag.note("replay report cancelled")
+            removeIfEmpty(folder)
+            end("Cancelled. The collected audio is kept.")
+        case let .failed(message):
+            Diag.error("replay report failed: collected audio unreadable")
+            removeIfEmpty(folder)
+            applyRawCaptureInfo(rawStore.info())
+            end(message)
+        case let .finished(markdown):
+            replayLabel = "Saving the report..."
+            let report = markdown + "\n\n---\n\n" + diagnosticsReport(fullLog: true)
+            let store = rawStore
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var failure: Int?
+                do {
+                    try report.write(to: folder.appendingPathComponent("report.md"), atomically: true, encoding: .utf8)
+                    try RawCaptureStore.wavData(raw).write(to: folder.appendingPathComponent("raw-audio.wav"), options: .atomic)
+                } catch {
+                    failure = (error as NSError).code
+                }
+                if failure == nil {
+                    // Start collecting afresh only once the report is safely saved.
+                    store.queue.sync { store.reset() }
+                }
+                Task { @MainActor in
+                    guard let self else { return }
+                    if let failure {
+                        Diag.error("replay report failed: couldn't write the files (error \(failure))")
+                        end("Couldn't save the report files. The collected audio is kept; try another folder.")
+                    } else {
+                        Diag.note("replay report finished in \(Int(Date().timeIntervalSince(started))) s; collected audio cleared")
+                        self.applyRawCaptureInfo(nil)
+                        end("Saved report.md and raw-audio.wav to the folder you chose.")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes a report folder this run created if nothing was written to it.
+    private func removeIfEmpty(_ folder: URL) {
+        if let items = try? FileManager.default.contentsOfDirectory(atPath: folder.path), items.isEmpty {
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
     // MARK: - Diagnostics report
 
     static var appVersion: String {
@@ -510,6 +701,37 @@ final class AppController: ObservableObject {
         } catch {
             errorText = "Couldn't change Launch at Login: \(error.localizedDescription)"
         }
+    }
+}
+
+/// Cancel switch for a replay run, read by the engine from its own thread.
+final class ReplayCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() { lock.lock(); value = true; lock.unlock() }
+}
+
+/// Forwards engine progress (any thread) only when the label changes or the
+/// fraction moves by at least 1%, so the Settings window isn't flooded.
+final class ReplayProgressRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastFraction = -1.0
+    private var lastLabel = ""
+    private let forward: (Double, String) -> Void
+
+    init(_ forward: @escaping (Double, String) -> Void) { self.forward = forward }
+
+    func send(_ fraction: Double, _ label: String) {
+        let f = max(0, min(1, fraction))
+        lock.lock()
+        let changed = label != lastLabel || abs(f - lastFraction) >= 0.01
+        if changed {
+            lastFraction = f
+            lastLabel = label
+        }
+        lock.unlock()
+        if changed { forward(f, label) }
     }
 }
 

@@ -175,6 +175,10 @@ final class Processor {
     private var captureCompletion: (([Float]) -> Void)?
     private var captureProgress: ((Double) -> Void)?
 
+    // Raw mic audio of the session that just ended, for the replay report
+    // (Promostrat fork). Handed over when the thread stops; see takeRawAudio().
+    private var sessionRaw: [Float] = []
+
     init(io: UnsafeMutablePointer<vi_io>, inputRate: Double, models: ModelFiles?, cache: ModelCache) {
         self.io = io
         self.inputRate = inputRate
@@ -213,6 +217,16 @@ final class Processor {
         captureProgress = progress
         captureCompletion = completion
         lock.unlock()
+    }
+
+    /// The session's raw mic audio (48 kHz mono, newest 120 s, before any
+    /// processing or gain). Call after stop(); returns it once, then empties.
+    func takeRawAudio() -> [Float] {
+        lock.lock()
+        defer { lock.unlock() }
+        let raw = sessionRaw
+        sessionRaw = []
+        return raw
     }
 
     func cancelCapture() {
@@ -282,6 +296,15 @@ final class Processor {
         var sessionLoadSum = 0.0, sessionMaxLoad = 0.0
         var firstAudioMs: Int?
         var chunksDone = 0
+        // Raw tap for the replay report: the newest 2 minutes of this session,
+        // handed over when the thread stops (before stop() returns).
+        var rawTap = RawRing(capacity: RawCaptureStore.maxSamples)
+        defer {
+            let raw = rawTap.ordered()
+            lock.lock()
+            sessionRaw = raw
+            lock.unlock()
+        }
 
         while true {
             lock.lock()
@@ -361,6 +384,12 @@ final class Processor {
             while pending.count >= chunk {
                 let block = Array(pending[0..<chunk])
                 pending.removeFirst(chunk)
+                // Raw 48 kHz block, before any processing or gain. Voice
+                // training audio is never collected for the replay report.
+                lock.lock()
+                let enrolling = captureTarget > 0
+                lock.unlock()
+                if !enrolling { rawTap.append(block) }
 
                 let started = DispatchTime.now().uptimeNanoseconds
                 var out = block

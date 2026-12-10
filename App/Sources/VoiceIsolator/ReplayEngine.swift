@@ -1,0 +1,852 @@
+import Foundation
+
+/// Replay report engine (Promostrat fork; spec: docs/fork/replay-report-spec.md, Part B).
+/// Replays the newest 2 minutes of raw dictation audio through the app's own models under a
+/// few settings, offline, and writes a Markdown report: how much of the colleagues' speech
+/// each setting removes, what it does to Caleb's own speech, and which words leak through.
+/// Nothing here runs unless Caleb clicks; nothing goes online. Missing optional models are
+/// skipped loudly (a warning at the top of the report), never silently.
+
+struct ReplaySettings {
+    var chunkMs: Int
+    var removeNoise: Bool
+    var onlyMyVoice: Bool
+    var outputGainDB: Float
+}
+
+struct ReplayInput {
+    var raw48k: [Float]            // mono, 48 kHz, newest 2 minutes
+    var micName: String
+    var voiceSample48k: [Float]?   // Caleb's training for that mic, if any
+    var current: ReplaySettings
+    var models: ModelFiles          // existing app models (DPDFNet, VoxLock)
+}
+
+enum ReplayEngine {
+    struct ModelStatus {
+        var transcription: Bool
+        var speechDetector: Bool
+        var speakerMatch: Bool
+
+        /// Plain names of what's missing, for Settings and the report.
+        var missing: [String] {
+            var m: [String] = []
+            if !speechDetector { m.append("speech detector (Silero VAD)") }
+            if !speakerMatch { m.append("voice matcher (WeSpeaker)") }
+            if !transcription { m.append("transcription (Parakeet v3)") }
+            return m
+        }
+    }
+
+    static func modelStatus() -> ModelStatus {
+        ModelStatus(transcription: ReplayModels.hasParakeet,
+                    speechDetector: ReplayModels.hasVAD,
+                    speakerMatch: ReplayModels.hasSpeaker)
+    }
+
+    /// Cosine similarity at or above which a stretch of speech counts as Caleb's.
+    /// Checked on the synthetic bench (10 Dec 2026): his stretches scored 0.81 to 0.91, the
+    /// colleagues' -0.01 to 0.32 (the similar-sounding male voice 0.18 to 0.32); 0.45 sits in
+    /// the gap, nearer the colleagues because a real mic and room lower his own scores.
+    static let speakerThreshold: Float = 0.45
+    /// Below this median similarity for his own segments, the report suggests retraining.
+    static let weakTrainingSimilarity: Float = 0.55
+
+    static let rate = 48000
+    static let asrRate = 16000
+
+    /// Every model the replay loads runs with one thread, so all the work happens on the
+    /// calling thread. ONNX Runtime's extra worker threads ignore the caller's priority and
+    /// would compete with live dictation; one thread keeps the replay at the caller's QoS.
+    static let modelThreads = 1
+
+    /// Blocking: all work runs on the calling thread (models use `modelThreads` = 1). The app
+    /// calls it from a `.background`-QoS queue so it never slows live dictation.
+    /// `progress(fraction, label)` is called on the calling thread.
+    /// Returns the report as Markdown. Checks `isCancelled()` between steps and chunks.
+    static func run(_ input: ReplayInput, progress: @escaping (Double, String) -> Void,
+                    isCancelled: @escaping () -> Bool) -> String? {
+        var job = Job(input: input, progress: progress, isCancelled: isCancelled)
+        return job.run()
+    }
+}
+
+// MARK: - The job
+
+private enum Who: String {
+    case you = "you"
+    case others = "others"
+    case unlabelled = "too short"
+}
+
+/// One stretch of speech that gets a label. Long detector segments are cut into pieces of
+/// at most 3 s so a colleague who answers without a pause still gets a label of their own.
+private struct Segment {
+    var range: Range<Int>        // 48 kHz samples of the raw input
+    var who: Who = .unlabelled
+    var similarity: Float?
+    var startsSpeech: Bool       // first piece of a detector segment (an onset)
+    var endsSpeech: Bool         // last piece (a tail)
+    var seconds: Double { Double(range.count) / Double(ReplayEngine.rate) }
+}
+
+private struct Config {
+    var name: String
+    var settings: ReplaySettings
+}
+
+/// One configuration replayed: the output aligned to the input, plus what was measured.
+private struct ConfigResult {
+    var config: Config
+    var voiceFilterRan: Bool
+    var problem: String?
+    var aligned: [Float] = []    // 48 kHz, same length and timing as the input
+    var lagMs: Double?
+    var chunks = 0
+    var p95Load = 0.0
+    var medianLoad = 0.0
+    // Measurements (dB, output gain taken out).
+    var othersRemovedDB: Float?          // all others stretches together (loud ones dominate)
+    var othersRemovedMedianDB: Float?    // the typical stretch
+    var othersStretchesRemoved = 0       // stretches cut by 20 dB or more
+    var youChangeDB: Float?
+    var onsetMedianDB: Float?
+    var onsetWorstDB: Float?
+    var tailMedianDB: Float?
+    var tailWorstDB: Float?
+    // Words.
+    var words: [[Transcriber.Word]] = []   // per segment, in output
+    var leakedWords: Int?
+    var lostWords: Int?
+}
+
+private struct Job {
+    let input: ReplayInput
+    let progress: (Double, String) -> Void
+    let isCancelled: () -> Bool
+
+    var warnings: [String] = []     // loud, at the top
+    var notes: [String] = []        // method notes
+    var segments: [Segment] = []
+    var speechRanges: [Range<Int>] = []   // detector segments, 48 kHz
+    var labelMethod = ""
+    var raw16: [Float] = []
+    var rawWords: [[Transcriber.Word]] = []
+    var results: [ConfigResult] = []
+    var asrDone = false
+    var timings: [(String, Double)] = []
+
+    init(input: ReplayInput, progress: @escaping (Double, String) -> Void, isCancelled: @escaping () -> Bool) {
+        self.input = input
+        self.progress = progress
+        self.isCancelled = isCancelled
+    }
+
+    var rate: Int { ReplayEngine.rate }
+
+    mutating func run() -> String? {
+        let started = Date()
+        guard input.raw48k.count >= rate * 5 else {
+            return header() + "\n> **No report:** less than 5 seconds of audio was collected.\n"
+        }
+        let status = ReplayEngine.modelStatus()
+        if !status.missing.isEmpty {
+            warnings.append("Missing models: \(status.missing.joined(separator: ", ")). Those parts were skipped or replaced by simpler level-based methods (see Method notes). To get them, run `scripts/fetch-replay-models.sh` in the app's source folder, then create another report.")
+        }
+
+        // 1. Speech segments.
+        progress(0.01, "Finding speech")
+        var t = Date()
+        raw16 = Self.downsample(input.raw48k, to: ReplayEngine.asrRate)
+        guard findSpeech(status: status) else { return nil }
+        timings.append(("Speech detection", Date().timeIntervalSince(t)))
+        if isCancelled() { return nil }
+
+        // 2. Who is speaking.
+        progress(0.06, "Recognising voices")
+        t = Date()
+        guard labelSpeakers(status: status) else { return nil }
+        timings.append(("Voice matching", Date().timeIntervalSince(t)))
+        if isCancelled() { return nil }
+
+        // 3 and 4. Replay each configuration and measure it.
+        let configs = configurations()
+        for (i, config) in configs.enumerated() {
+            let lo = 0.12 + 0.5 * Double(i) / Double(configs.count)
+            let span = 0.5 / Double(configs.count)
+            t = Date()
+            guard var r = replay(config, report: { f in
+                progress(lo + span * f, "Replaying \(i + 1) of \(configs.count): \(config.name)")
+            }) else { return nil }
+            measure(&r)
+            results.append(r)
+            timings.append(("Replay \(config.name)", Date().timeIntervalSince(t)))
+        }
+
+        // 5. Words.
+        if status.transcription {
+            t = Date()
+            guard transcribeAll() else { return nil }
+            timings.append(("Transcription", Date().timeIntervalSince(t)))
+        } else {
+            notes.append("Words were not counted: the transcription model (Parakeet v3) is missing.")
+        }
+
+        progress(1, "Writing report")
+        timings.append(("Total", Date().timeIntervalSince(started)))
+        return markdown()
+    }
+
+    // MARK: Step 1: speech segments
+
+    mutating func findSpeech(status: ReplayEngine.ModelStatus) -> Bool {
+        var found16: [Range<Int>]?
+        if status.speechDetector {
+            if let vad = SpeechDetector(model: ReplayModels.vad) {
+                guard let s = vad.segments(raw16, isCancelled: isCancelled) else { return false }
+                found16 = s
+                notes.append("Speech found with the Silero speech detector.")
+            } else {
+                Diag.error("replay: speech detector model failed to load")
+                warnings.append("The speech detector model is present but failed to load, so a simple level detector was used instead. Re-run `scripts/fetch-replay-models.sh`.")
+            }
+        }
+        if found16 == nil {
+            found16 = Self.energySegments(raw16, rate: ReplayEngine.asrRate)
+            notes.append("Speech found with a simple level detector (the Silero speech detector was not available), so quiet speech and pauses are less precise.")
+        }
+        let ratio = rate / ReplayEngine.asrRate
+        speechRanges = (found16 ?? []).map { ($0.lowerBound * ratio)..<min(input.raw48k.count, $0.upperBound * ratio) }
+
+        // Cut long segments into pieces of at most 3 s (each at least 1.5 s).
+        let maxPiece = rate * 3
+        for r in speechRanges {
+            let pieces = max(1, Int((Double(r.count) / Double(maxPiece)).rounded(.up)))
+            let size = r.count / pieces
+            for p in 0..<pieces {
+                let lo = r.lowerBound + p * size
+                let hi = p == pieces - 1 ? r.upperBound : lo + size
+                segments.append(Segment(range: lo..<hi, startsSpeech: p == 0, endsSpeech: p == pieces - 1))
+            }
+        }
+        return true
+    }
+
+    /// Fallback speech detector: 30 ms frames more than 12 dB above the noise floor
+    /// (10th percentile frame), gaps under 0.3 s bridged, stretches under 0.25 s dropped.
+    static func energySegments(_ x: [Float], rate: Int) -> [Range<Int>] {
+        let frame = rate * 30 / 1000
+        guard x.count >= frame * 10 else { return [] }
+        var levels: [Float] = []
+        var i = 0
+        while i + frame <= x.count {
+            levels.append(dB(rms(x[i..<i + frame])))
+            i += frame
+        }
+        let floor = levels.sorted()[levels.count / 10]
+        let threshold = max(floor + 12, -60)
+        var out: [Range<Int>] = []
+        var start: Int?
+        var lastSpeech = -1
+        let bridge = Int(0.3 * Double(rate) / Double(frame))
+        for (f, level) in levels.enumerated() {
+            if level >= threshold {
+                if start == nil { start = f }
+                else if f - lastSpeech > bridge, let s = start {
+                    out.append(s * frame..<(lastSpeech + 1) * frame)
+                    start = f
+                }
+                lastSpeech = f
+            }
+        }
+        if let s = start { out.append(s * frame..<(lastSpeech + 1) * frame) }
+        return out.filter { $0.count >= rate / 4 }
+    }
+
+    // MARK: Step 2: who is speaking
+
+    mutating func labelSpeakers(status: ReplayEngine.ModelStatus) -> Bool {
+        let minSamples = Int(0.6 * Double(rate))
+        let ratio = rate / ReplayEngine.asrRate
+        var embedder: SpeakerEmbedder?
+        var reference: [Float]?
+        if status.speakerMatch {
+            embedder = SpeakerEmbedder(model: ReplayModels.speaker, threads: ReplayEngine.modelThreads)
+            if embedder == nil {
+                Diag.error("replay: voice matcher model failed to load")
+                warnings.append("The voice matcher model is present but failed to load, so voices were told apart by loudness instead. Re-run `scripts/fetch-replay-models.sh`.")
+            }
+        }
+        if let embedder {
+            if let sample = input.voiceSample48k, !sample.isEmpty {
+                let s16 = Self.downsample(sample, to: ReplayEngine.asrRate)
+                reference = embedder.embedding(s16[...])
+                if reference == nil {
+                    warnings.append("Your voice training for this mic was too short to match against, so voices were told apart by loudness instead. Retrain your voice in Settings.")
+                }
+            } else {
+                warnings.append("There is no voice training for this mic, so voices were told apart by loudness instead, and the voice filter could not run. Train your voice in Settings, then create another report.")
+            }
+        }
+
+        if let embedder, let reference {
+            labelMethod = "voice match"
+            for i in segments.indices where segments[i].range.count >= minSamples {
+                if i % 4 == 0, isCancelled() { return false }
+                progress(0.06 + 0.06 * Double(i) / Double(max(1, segments.count)), "Recognising voices")
+                let r = segments[i].range
+                let lo = r.lowerBound / ratio, hi = min(raw16.count, r.upperBound / ratio)
+                guard let e = embedder.embedding(raw16[lo..<hi]) else { continue }
+                let sim = SpeakerEmbedder.cosine(e, reference)
+                segments[i].similarity = sim
+                segments[i].who = sim >= ReplayEngine.speakerThreshold ? .you : .others
+            }
+            notes.append(String(format: "Voices told apart by voice match (WeSpeaker embeddings, cosine similarity to your training sample; %.2f or more = you). Stretches shorter than 0.6 s are not labelled.", ReplayEngine.speakerThreshold))
+        } else {
+            labelMethod = "loudness"
+            // Without a voice match: Caleb is nearest the mic, so stretches within 10 dB
+            // of the loudest tenth are taken to be him.
+            let levels = segments.map { dB(rms(input.raw48k[$0.range])) }
+            let sorted = levels.sorted()
+            let loud = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, sorted.count * 9 / 10)]
+            for i in segments.indices where segments[i].range.count >= minSamples {
+                segments[i].who = levels[i] >= loud - 10 ? .you : .others
+            }
+            notes.append("Voices told apart by loudness only (stretches within 10 dB of the loudest tenth count as you). This is a rough guess: a loud colleague counts as you and quiet speech of yours counts as others.")
+        }
+        return true
+    }
+
+    // MARK: Step 3: configurations
+
+    /// Current settings, voice filter off, 80 ms chunks, noise removal toggled; duplicates
+    /// skipped. The voice filter only counts as on when there's a training sample, as in the app.
+    func configurations() -> [Config] {
+        let hasSample = !(input.voiceSample48k ?? []).isEmpty
+        var current = input.current
+        if !hasSample { current.onlyMyVoice = false }
+        var list: [Config] = [Config(name: "Your settings", settings: current)]
+        var b = current; b.onlyMyVoice = false
+        list.append(Config(name: "Voice filter off", settings: b))
+        var c = current; c.chunkMs = 80
+        list.append(Config(name: "80 ms chunks", settings: c))
+        var d = current; d.removeNoise.toggle()
+        list.append(Config(name: d.removeNoise ? "Noise removal on" : "Noise removal off", settings: d))
+        var seen: [ReplaySettings] = []
+        return list.filter { cfg in
+            if seen.contains(where: { $0.same(as: cfg.settings) }) { return false }
+            seen.append(cfg.settings)
+            return true
+        }
+    }
+
+    /// Runs one configuration exactly like `Processor`: 48 kHz chunks -> [DPDFNet] ->
+    /// [VoxLock at 16 kHz -> 48 kHz] -> output gain. Then measures the model lag and aligns.
+    func replay(_ config: Config, report: (Double) -> Void) -> ConfigResult? {
+        let s = config.settings
+        var result = ConfigResult(config: config, voiceFilterRan: false)
+        let models = input.models
+        var noise: StreamingDenoiser?
+        var voice: StreamingDenoiser?
+        var upsampler: StreamResampler?
+        if s.removeNoise {
+            // One thread: StreamingDenoiser's default, as in the app.
+            noise = StreamingDenoiser.noiseSuppressor(model: models.noise)
+            if noise == nil {
+                Diag.error("replay: noise model failed to load")
+                result.problem = "the noise model failed to load, so noise was not removed"
+            }
+        }
+        if s.onlyMyVoice, let sample = input.voiceSample48k {
+            voice = StreamingDenoiser.voiceIsolator(
+                enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: ReplayEngine.modelThreads)
+            if let v = voice, v.setVoiceSample(sample, sampleRate: rate) {
+                upsampler = StreamResampler(from: Double(v.modelSampleRate), to: Double(rate))
+                result.voiceFilterRan = upsampler != nil
+            } else {
+                Diag.error("replay: voice filter could not start")
+                result.problem = "the voice filter could not start (model or training failed to load), so other voices were not removed"
+                voice = nil
+            }
+        }
+
+        // Half a second of silence after the end flushes what the models still hold.
+        let padded = input.raw48k + [Float](repeating: 0, count: rate / 2)
+        let chunk = s.chunkMs * rate / 1000
+        let chunkSeconds = Double(chunk) / Double(rate)
+        var out: [Float] = []
+        out.reserveCapacity(padded.count + rate)
+        var loads: [Double] = []
+        let gain = powf(10, s.outputGainDB / 20)
+        var i = 0
+        while i + chunk <= padded.count {
+            if loads.count % 25 == 0 {
+                if isCancelled() { return nil }
+                report(Double(i) / Double(padded.count))
+            }
+            let started = DispatchTime.now().uptimeNanoseconds
+            var block = Array(padded[i..<i + chunk])
+            if let noise { block = noise.process(block, sampleRate: rate) }
+            if let voice, let upsampler, !block.isEmpty {
+                let isolated = voice.process(block, sampleRate: rate)
+                block = isolated.isEmpty ? [] : upsampler.process(isolated)
+            }
+            if s.outputGainDB != 0 {
+                for k in block.indices { block[k] = max(-1, min(1, block[k] * gain)) }
+            }
+            out.append(contentsOf: block)
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
+            loads.append(elapsed / chunkSeconds)
+            i += chunk
+        }
+        result.chunks = loads.count
+        let sortedLoads = loads.sorted()
+        result.medianLoad = sortedLoads[sortedLoads.count / 2]
+        result.p95Load = sortedLoads[min(sortedLoads.count - 1, sortedLoads.count * 95 / 100)]
+
+        // Align: the lag that best matches output to input over Caleb's speech (or any speech).
+        let you = segments.filter { $0.who == .you }.map(\.range)
+        let lag = Self.bestLag(input: input.raw48k, output: out, over: you.isEmpty ? speechRanges : you, rate: rate)
+        result.lagMs = lag.map { Double($0) * 1000 / Double(rate) }
+        let shift = lag ?? 0
+        var aligned = [Float](repeating: 0, count: input.raw48k.count)
+        for k in aligned.indices {
+            let j = k + shift
+            if j >= 0, j < out.count { aligned[k] = out[j] }
+        }
+        result.aligned = aligned
+        return result
+    }
+
+    /// Lag (output minus input, in samples) with the highest cross-correlation, searched from
+    /// -100 ms to +400 ms on up to 10 s of speech. nil when the output has nothing to match.
+    static func bestLag(input: [Float], output: [Float], over ranges: [Range<Int>], rate: Int) -> Int? {
+        var idx: [Int] = []
+        let limit = rate * 10
+        for r in ranges {
+            for k in stride(from: r.lowerBound, to: r.upperBound, by: 4) {
+                idx.append(k)
+                if idx.count * 4 >= limit { break }
+            }
+            if idx.count * 4 >= limit { break }
+        }
+        guard !idx.isEmpty else { return nil }
+        var best: Float = 0
+        var bestLag: Int?
+        let step = rate / 2000 // 0.5 ms
+        for lag in stride(from: -rate / 10, through: rate * 4 / 10, by: step) {
+            var c: Float = 0
+            for k in idx {
+                let j = k + lag
+                if j >= 0, j < output.count { c += input[k] * output[j] }
+            }
+            if c > best { best = c; bestLag = lag }
+        }
+        return bestLag
+    }
+
+    // MARK: Step 4: measurements
+
+    func measure(_ r: inout ConfigResult) {
+        let raw = input.raw48k
+        let out = r.aligned
+        let you = segments.filter { $0.who == .you }
+        let others = segments.filter { $0.who == .others }
+        let g = r.config.settings.outputGainDB
+        if !others.isEmpty {
+            r.othersRemovedDB = Self.level(raw, others.map(\.range)) - Self.level(out, others.map(\.range)) + g
+            // Per stretch too: one colleague the filter can't tell apart dominates the total
+            // and would hide that another colleague is removed completely.
+            let each = others.map { Self.level(raw, [$0.range]) - Self.level(out, [$0.range]) + g }
+            r.othersRemovedMedianDB = median(each)
+            r.othersStretchesRemoved = each.filter { $0 >= 20 }.count
+        }
+        if !you.isEmpty {
+            r.youChangeDB = Self.level(out, you.map(\.range)) - Self.level(raw, you.map(\.range)) - g
+        }
+        let edge = Int(0.3 * Double(rate))
+        var onsets: [Float] = [], tails: [Float] = []
+        for s in you where s.range.count >= edge * 2 {
+            if s.startsSpeech {
+                let head = s.range.lowerBound..<s.range.lowerBound + edge
+                onsets.append(Self.level(out, [head]) - Self.level(raw, [head]) - g)
+            }
+            if s.endsSpeech {
+                let tail = s.range.upperBound - edge..<s.range.upperBound
+                tails.append(Self.level(out, [tail]) - Self.level(raw, [tail]) - g)
+            }
+        }
+        if !onsets.isEmpty {
+            r.onsetMedianDB = median(onsets)
+            r.onsetWorstDB = onsets.min()
+        }
+        if !tails.isEmpty {
+            r.tailMedianDB = median(tails)
+            r.tailWorstDB = tails.min()
+        }
+    }
+
+    // MARK: Step 5: words
+
+    /// Transcribes the raw input and every configuration's aligned output in windows of up
+    /// to 25 s of speech, so quiet leftovers are heard in context as a dictation app hears
+    /// them. Each word is then credited to the labelled segment it starts in.
+    mutating func transcribeAll() -> Bool {
+        progress(0.62, "Loading transcription model")
+        guard let asr = Transcriber(threads: ReplayEngine.modelThreads) else {
+            Diag.error("replay: transcription model failed to load")
+            warnings.append("The transcription model is present but failed to load, so words were not counted. Re-run `scripts/fetch-replay-models.sh`.")
+            return true
+        }
+        let windows = Self.windows(speech: speechRanges, total: input.raw48k.count, rate: rate)
+        let passes = 1 + results.count
+        for pass in 0..<passes {
+            if isCancelled() { return false }
+            let label = pass == 0 ? "the original audio" : results[pass - 1].config.name
+            let signal16 = pass == 0 ? raw16 : Self.downsample(results[pass - 1].aligned, to: ReplayEngine.asrRate)
+            var perSegment = [[Transcriber.Word]](repeating: [], count: segments.count)
+            for (w, window) in windows.enumerated() {
+                if isCancelled() { return false }
+                progress(0.65 + 0.35 * (Double(pass) + Double(w) / Double(windows.count)) / Double(passes),
+                         "Transcribing \(pass + 1) of \(passes): \(label)")
+                let lo = window.lowerBound / 3, hi = min(signal16.count, window.upperBound / 3)
+                guard hi > lo else { continue }
+                for word in asr.words(signal16[lo..<hi]) {
+                    let at = window.lowerBound + Int(word.time * Double(rate))
+                    if let s = segmentIndex(at: at) { perSegment[s].append(word) }
+                }
+            }
+            if pass == 0 { rawWords = perSegment } else { results[pass - 1].words = perSegment }
+        }
+        let youIdx = segments.indices.filter { segments[$0].who == .you }
+        let othersIdx = segments.indices.filter { segments[$0].who == .others }
+        let rawYou = youIdx.flatMap { rawWords[$0] }.map { Self.normalise($0.text) }.filter { !$0.isEmpty }
+        for i in results.indices {
+            results[i].leakedWords = othersIdx.reduce(0) { n, s in
+                n + results[i].words[s].filter { !Self.normalise($0.text).isEmpty }.count
+            }
+            let outYou = youIdx.flatMap { results[i].words[$0] }.map { Self.normalise($0.text) }.filter { !$0.isEmpty }
+            results[i].lostWords = Self.editDistance(rawYou, outYou)
+        }
+        asrDone = true
+        notes.append("Words counted with Parakeet v3 (offline). Leaked words = words recognised in the output during stretches labelled as others. Words lost = word-level differences (missing, changed or extra) between your stretches in the original audio and in the output.")
+        return true
+    }
+
+    /// Which labelled segment (you or others) a word starting at `at` belongs to, allowing
+    /// 0.2 s of slack because word timings are approximate.
+    func segmentIndex(at: Int) -> Int? {
+        let slack = rate / 5
+        var best: (Int, Int)?
+        for (i, s) in segments.enumerated() where s.who != .unlabelled {
+            let d = at < s.range.lowerBound ? s.range.lowerBound - at : (at >= s.range.upperBound ? at - s.range.upperBound + 1 : 0)
+            if d <= slack, best == nil || d < best!.1 { best = (i, d) }
+        }
+        return best?.0
+    }
+
+    /// Windows (48 kHz samples) that each hold whole speech segments and at most 25 s of
+    /// audio, with 0.3 s of context either side where there is room.
+    static func windows(speech: [Range<Int>], total: Int, rate: Int) -> [Range<Int>] {
+        let pad = rate * 3 / 10
+        let maxLen = rate * 25
+        var out: [Range<Int>] = []
+        var current: Range<Int>?
+        for s in speech {
+            let lo = max(0, s.lowerBound - pad), hi = min(total, s.upperBound + pad)
+            if let c = current, hi - c.lowerBound <= maxLen {
+                current = c.lowerBound..<max(c.upperBound, hi)
+            } else {
+                if let c = current { out.append(c) }
+                current = lo..<hi
+            }
+        }
+        if let c = current { out.append(c) }
+        // Neighbouring windows may overlap by their padding; trim so no word is counted twice.
+        for i in out.indices.dropFirst() where out[i].lowerBound < out[i - 1].upperBound {
+            let mid = (out[i].lowerBound + out[i - 1].upperBound) / 2
+            out[i - 1] = out[i - 1].lowerBound..<mid
+            out[i] = mid..<out[i].upperBound
+        }
+        return out
+    }
+
+    static func normalise(_ word: String) -> String {
+        String(word.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "'" })
+    }
+
+    /// Word-level Levenshtein distance.
+    static func editDistance(_ a: [String], _ b: [String]) -> Int {
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
+        var prev = Array(0...b.count)
+        var cur = [Int](repeating: 0, count: b.count + 1)
+        for i in 1...a.count {
+            cur[0] = i
+            for j in 1...b.count {
+                cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+            }
+            swap(&prev, &cur)
+        }
+        return prev[b.count]
+    }
+
+    // MARK: Signal helpers
+
+    /// Whole-signal resample through the app's own `StreamResampler`, padded so the
+    /// converter's last samples come out, then trimmed to the exact expected length.
+    static func downsample(_ x: [Float], to target: Int) -> [Float] {
+        guard let rs = StreamResampler(from: Double(ReplayEngine.rate), to: Double(target)) else { return [] }
+        let want = x.count * target / ReplayEngine.rate
+        var out: [Float] = []
+        out.reserveCapacity(want + target)
+        var i = 0
+        let block = ReplayEngine.rate
+        while i < x.count {
+            out.append(contentsOf: rs.process(Array(x[i..<min(x.count, i + block)])))
+            i += block
+        }
+        out.append(contentsOf: rs.process([Float](repeating: 0, count: ReplayEngine.rate / 10)))
+        if out.count < want { out += [Float](repeating: 0, count: want - out.count) }
+        return Array(out.prefix(want))
+    }
+
+    /// Level of the combined ranges, in dBFS (energy-weighted, so loud stretches dominate).
+    static func level(_ x: [Float], _ ranges: [Range<Int>]) -> Float {
+        var sum: Double = 0
+        var n = 0
+        for r in ranges {
+            let hi = min(r.upperBound, x.count)
+            guard r.lowerBound < hi else { continue }
+            for k in r.lowerBound..<hi { sum += Double(x[k] * x[k]) }
+            n += hi - r.lowerBound
+        }
+        return n == 0 ? -120 : dB(Float((sum / Double(n)).squareRoot()))
+    }
+
+    // MARK: Step 6 and 7: advice and Markdown
+
+    func header() -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "d MMM yyyy, HH:mm"
+        let seconds = Double(input.raw48k.count) / Double(rate)
+        return """
+        # Mac Voice Isolator replay report
+
+        - **Date:** \(f.string(from: Date()))
+        - **Mic:** \(input.micName)
+        - **Audio replayed:** \(Self.clock(seconds)) of your most recent dictation
+        - **Your settings:** \(Self.describe(input.current)), output gain \(Self.signed(input.current.outputGainDB)) dB, voice training for this mic: \((input.voiceSample48k ?? []).isEmpty ? "none" : "yes")
+
+        """
+    }
+
+    func markdown() -> String {
+        var md = header()
+        if !warnings.isEmpty {
+            md += "\n> **Warning: parts of this report were skipped or simplified.**\n"
+            for w in warnings { md += "> - \(w)\n" }
+        }
+
+        let you = segments.filter { $0.who == .you }
+        let others = segments.filter { $0.who == .others }
+        md += "\n## Summary\n\n"
+        md += "Speech found: \(Self.clock(you.reduce(0) { $0 + $1.seconds })) of you in \(you.count) stretches, \(Self.clock(others.reduce(0) { $0 + $1.seconds })) of others in \(others.count) stretches (told apart by \(labelMethod)).\n\n"
+        let rawOthersWords = asrDone ? segments.indices.filter { segments[$0].who == .others }.reduce(0) { $0 + rawWords[$1].count } : 0
+        let rawYouWords = asrDone ? segments.indices.filter { segments[$0].who == .you }.reduce(0) { $0 + rawWords[$1].count } : 0
+        md += "| Setting | Others removed (typical / overall) | Others stretches cut 20 dB+ | Leaked words | Your level | Your onset (median / worst) | Your tail (median / worst) | Your words lost | Processing time (1 thread) |\n"
+        md += "|---|---|---|---|---|---|---|---|---|\n"
+        for r in results {
+            let name = r.config.name + " (" + Self.describe(r.config.settings) + ")" + (r.problem != nil ? " ⚠️" : "")
+            let leaked = r.leakedWords.map { "\($0) of \(rawOthersWords)" } ?? "not counted"
+            let lost = r.lostWords.map { "\($0) of \(rawYouWords)" } ?? "not counted"
+            md += "| \(name) | \(Self.fmt(r.othersRemovedMedianDB)) / \(Self.fmt(r.othersRemovedDB)) | \(r.othersRemovedDB == nil ? "n/a" : "\(r.othersStretchesRemoved) of \(others.count)") | \(leaked) | \(Self.fmtSigned(r.youChangeDB)) | \(Self.fmtSigned(r.onsetMedianDB)) / \(Self.fmtSigned(r.onsetWorstDB)) | \(Self.fmtSigned(r.tailMedianDB)) / \(Self.fmtSigned(r.tailWorstDB)) | \(lost) | \(String(format: "%.0f%% (p95 %.0f%%)", r.medianLoad * 100, r.p95Load * 100)) |\n"
+        }
+        md += "\nLevels are compared with your output gain taken out, so 0 dB means unchanged; negative means quieter. Others removed: typical is the median stretch, overall is all of their speech together, where any colleague the filter misses dominates. Onset and tail are the first and last 300 ms of each stretch of your speech. Processing time is the median share of real time each chunk took in this replay, on one thread so the replay never competes with live dictation; live, the voice filter uses \(ModelCache.voiceThreads) threads and is faster, so compare the settings with each other, not with 100%. Live slow chunks are in the diagnostics below.\n"
+        for r in results where r.problem != nil {
+            md += "\n⚠️ \(r.config.name): \(r.problem!).\n"
+        }
+
+        md += "\n## Advice\n\n"
+        for a in advice() { md += "- \(a)\n" }
+
+        md += "\n## Method notes\n\n"
+        for n in notes { md += "- \(n)\n" }
+        let sims = segments.compactMap(\.similarity)
+        if !sims.isEmpty {
+            let ys = you.compactMap(\.similarity), os = others.compactMap(\.similarity)
+            md += "- Voice match similarity: you \(Self.spread(ys)); others \(Self.spread(os)). Distribution (all labelled stretches):\n"
+            md += "\n```\n" + Self.histogram(sims) + "```\n\n"
+        }
+        for r in results {
+            md += "- \(r.config.name): model delay \(r.lagMs.map { String(format: "%.1f ms", $0) } ?? "not measurable (output silent)"), median processing load \(String(format: "%.0f%%", r.medianLoad * 100)) of real time over \(r.chunks) chunks\(r.voiceFilterRan ? "" : (r.config.settings.onlyMyVoice ? ", voice filter did NOT run" : "")).\n"
+        }
+        md += "- The replay runs each setting one after another on one thread at low priority, on this Mac as it is now, so processing times depend on what else was running.\n"
+        md += "- Time taken: " + timings.map { "\($0.0) \(String(format: "%.1f s", $0.1))" }.joined(separator: ", ") + ".\n"
+
+        md += "\n<details>\n<summary>Stretch by stretch, with transcripts</summary>\n\n"
+        md += "| Time | Who | Similarity | Level in | " + results.map { "\($0.config.name) change" }.joined(separator: " | ") + " |\n"
+        md += "|---|---|---|---|" + String(repeating: "---|", count: results.count) + "\n"
+        for s in segments {
+            let lin = Self.level(input.raw48k, [s.range])
+            let changes = results.map { r in Self.fmtSigned(Self.level(r.aligned, [s.range]) - lin - r.config.settings.outputGainDB) }
+            md += "| \(Self.clock(Double(s.range.lowerBound) / Double(rate), tenths: true))–\(Self.clock(Double(s.range.upperBound) / Double(rate), tenths: true)) | \(s.who.rawValue) | \(s.similarity.map { String(format: "%.2f", $0) } ?? "") | \(String(format: "%.1f dB", lin)) | " + changes.joined(separator: " | ") + " |\n"
+        }
+        if asrDone {
+            md += "\n### Transcripts\n\n"
+            for (i, s) in segments.enumerated() where s.who != .unlabelled {
+                let original = rawWords[i].map(\.text).joined(separator: " ")
+                md += "**\(Self.clock(Double(s.range.lowerBound) / Double(rate), tenths: true)) \(s.who.rawValue)**\n"
+                md += "- Original: \(original.isEmpty ? "(nothing recognised)" : original)\n"
+                for r in results {
+                    let t = r.words[i].map(\.text).joined(separator: " ")
+                    md += "- \(r.config.name): \(t.isEmpty ? "(nothing recognised)" : t)\n"
+                }
+                md += "\n"
+            }
+        }
+        md += "</details>\n"
+        return md
+    }
+
+    func advice() -> [String] {
+        var list: [String] = []
+        let you = segments.filter { $0.who == .you }
+        let others = segments.filter { $0.who == .others }
+
+        // Input level: his speech peaks (99.9th percentile, so a single click doesn't count).
+        if !you.isEmpty {
+            var mags: [Float] = []
+            for s in you { for k in stride(from: s.range.lowerBound, to: s.range.upperBound, by: 2) { mags.append(abs(input.raw48k[k])) } }
+            mags.sort()
+            let peak = dB(mags[min(mags.count - 1, mags.count * 999 / 1000)])
+            let clipped = input.raw48k.reduce(0) { $0 + (abs($1) >= 0.999 ? 1 : 0) }
+            if clipped > 10 || peak > -3 {
+                list.append(String(format: "Input level: your speech peaks at %.0f dBFS%@. Turn the mic's input gain down a little.", peak, clipped > 10 ? " and the audio clips" : ""))
+            } else if peak < -24 {
+                list.append(String(format: "Input level: your speech peaks at only %.0f dBFS. Turn the mic's input gain up (or move the mic closer).", peak))
+            } else {
+                list.append(String(format: "Input level: your speech peaks at %.0f dBFS, which is fine.", peak))
+            }
+        }
+
+        // Gap between him and others.
+        if !you.isEmpty, !others.isEmpty {
+            let gap = median(you.map { Self.level(input.raw48k, [$0.range]) }) - median(others.map { Self.level(input.raw48k, [$0.range]) })
+            list.append(String(format: "Before any processing, you are %.0f dB louder than others at the mic (median). %@", gap,
+                               gap < 10 ? "That's a small gap, so the models have to work hard." : "That's a healthy gap."))
+        }
+
+        // Best configuration.
+        if let best = bestConfig() {
+            list.append("Best setting here: **\(best.config.name)** (\(Self.describe(best.config.settings))). \(reason(for: best))")
+        }
+
+        // Training quality.
+        let ys = you.compactMap(\.similarity)
+        if !ys.isEmpty {
+            let m = median(ys)
+            if m < ReplayEngine.weakTrainingSimilarity {
+                list.append(String(format: "Your voice training matches your speech here only weakly (median similarity %.2f). Retrain your voice in Settings, sitting and speaking as you normally do when dictating.", m))
+            } else {
+                list.append(String(format: "Your voice training matches your speech well (median similarity %.2f).", m))
+            }
+        }
+
+        // Hardware options: only ever "try it".
+        if let current = results.first, let removed = current.othersRemovedDB, removed < 20 || (current.leakedWords ?? 0) > 0 {
+            list.append("Colleagues still come through with your settings. It may be worth trying your headset's own noise cancelling, or macOS Mic Mode \"Voice Isolation\" (Control Centre while dictating), then running another report to compare.")
+        }
+        return list
+    }
+
+    /// Fewest leaked plus lost words when words were counted, otherwise most of others
+    /// removed (overall) without costing more than 6 dB of your speech. Speed isn't judged
+    /// here: the one-thread replay can't tell whether a setting keeps up live (the
+    /// diagnostics can). His current settings win unless another is clearly better, so a
+    /// difference of a word or two never sends him to change settings.
+    func bestConfig() -> ConfigResult? {
+        let usable = results.filter { $0.problem == nil }
+        guard !usable.isEmpty else { return nil }
+        let current = results.first.flatMap { $0.problem == nil ? $0 : nil }
+        if asrDone {
+            func words(_ r: ConfigResult) -> Int { (r.leakedWords ?? 0) + (r.lostWords ?? 0) }
+            let best = usable.min { a, b in
+                words(a) != words(b) ? words(a) < words(b) : (a.othersRemovedDB ?? 0) > (b.othersRemovedDB ?? 0)
+            }!
+            if let current, words(current) - words(best) < max(3, words(current) / 10) { return current }
+            return best
+        }
+        let safe = usable.filter { ($0.youChangeDB ?? 0) > -6 && ($0.onsetMedianDB ?? 0) > -6 }
+        let best = (safe.isEmpty ? usable : safe).max { ($0.othersRemovedDB ?? 0) < ($1.othersRemovedDB ?? 0) }!
+        if let current, safe.contains(where: { $0.config.name == current.config.name }),
+           (best.othersRemovedDB ?? 0) - (current.othersRemovedDB ?? 0) < 3 { return current }
+        return best
+    }
+
+    func reason(for r: ConfigResult) -> String {
+        var parts: [String] = []
+        if let d = r.othersRemovedMedianDB, let all = r.othersRemovedDB {
+            parts.append(String(format: "it cut a typical stretch of the others by %.0f dB (%.0f dB over all of their speech)", d, all))
+        }
+        if let l = r.leakedWords { parts.append("let \(l) of their words through") }
+        if let l = r.lostWords { parts.append("changed or lost \(l) of yours") }
+        if let o = r.onsetMedianDB { parts.append(String(format: "and changed the start of your speech by %@ dB", Self.signed(o))) }
+        var s = parts.isEmpty ? "" : "In this replay " + parts.joined(separator: ", ") + "."
+        if r.config.name == results.first?.config.name { s += " That's what you already use; no other setting did clearly better." }
+        else { s += " Try it in Settings, dictate as usual for a while, then create another report to confirm." }
+        return s
+    }
+
+    // MARK: Formatting
+
+    static func describe(_ s: ReplaySettings) -> String {
+        "\(s.chunkMs) ms, noise removal \(s.removeNoise ? "on" : "off"), voice filter \(s.onlyMyVoice ? "on" : "off")"
+    }
+    static func fmt(_ v: Float?) -> String { v.map { String(format: "%.1f dB", $0) } ?? "n/a" }
+    static func fmtSigned(_ v: Float?) -> String { v.map { signed($0) + " dB" } ?? "n/a" }
+    static func signed(_ v: Float) -> String { String(format: "%+.1f", v) }
+    static func clock(_ seconds: Double, tenths: Bool = false) -> String {
+        let m = Int(seconds) / 60
+        let s = seconds - Double(m * 60)
+        return tenths ? String(format: "%d:%04.1f", m, s) : String(format: "%d:%02d", m, Int(s.rounded()))
+    }
+    static func spread(_ v: [Float]) -> String {
+        guard !v.isEmpty else { return "none" }
+        let s = v.sorted()
+        return String(format: "min %.2f, median %.2f, max %.2f (%d)", s.first!, median(s), s.last!, s.count)
+    }
+    static func histogram(_ v: [Float]) -> String {
+        var out = ""
+        var lo: Float = -0.2
+        while lo < 1 {
+            let n = v.filter { $0 >= lo && $0 < lo + 0.1 }.count
+            let marker = lo < ReplayEngine.speakerThreshold && ReplayEngine.speakerThreshold < lo + 0.1 ? "  <- threshold" : ""
+            out += String(format: "%5.1f to %4.1f  %@%@\n", lo, lo + 0.1, String(repeating: "#", count: n), marker)
+            lo += 0.1
+        }
+        return out
+    }
+}
+
+private extension ReplaySettings {
+    func same(as o: ReplaySettings) -> Bool {
+        chunkMs == o.chunkMs && removeNoise == o.removeNoise && onlyMyVoice == o.onlyMyVoice && outputGainDB == o.outputGainDB
+    }
+}
+
+private func rms(_ x: ArraySlice<Float>) -> Float {
+    guard !x.isEmpty else { return 0 }
+    var s: Float = 0
+    for v in x { s += v * v }
+    return (s / Float(x.count)).squareRoot()
+}
+
+private func dB(_ v: Float) -> Float { 20 * log10(max(v, 1e-6)) }
+
+private func median(_ v: [Float]) -> Float {
+    guard !v.isEmpty else { return 0 }
+    let s = v.sorted()
+    return s.count % 2 == 1 ? s[s.count / 2] : (s[s.count / 2 - 1] + s[s.count / 2]) / 2
+}

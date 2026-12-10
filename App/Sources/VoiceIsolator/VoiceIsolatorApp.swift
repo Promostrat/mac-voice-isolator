@@ -175,6 +175,10 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 320)
+        // Report the content's real height so the menu bar window grows and
+        // shrinks with it (upstream's fix); otherwise a taller earlier state
+        // leaves empty strips above and below the panel.
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -237,9 +241,10 @@ struct SettingsView: View {
                     .foregroundStyle(c.cpuLoad > 0.8 ? .orange : .secondary)
             }
             Toggle("Launch at login", isOn: $c.launchAtLogin)
+            ReplayReportSection()
             Section("Diagnostics") {
                 Text("A local record of each dictation: start delay, CPU load, dropouts and problems. "
-                     + "No audio is recorded. Copy or save it to review how things went.")
+                     + "The log holds no audio. Copy the recent part or save the full log to review how things went.")
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
@@ -247,8 +252,9 @@ struct SettingsView: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(c.diagnosticsReport(fullLog: false), forType: .string)
                     }
-                    Button("Save diagnostics...") { DiagnosticsExport.save(c.diagnosticsReport(fullLog: false), name: "diagnostics") }
-                    Button("Save full log...") { DiagnosticsExport.save(c.diagnosticsReport(fullLog: true), name: "full log") }
+                    .help("Copies the setup and the last 400 log lines.")
+                    Button("Save diagnostics...") { DiagnosticsExport.save(c.diagnosticsReport(fullLog: true), name: "diagnostics") }
+                        .help("Saves the setup and the full log as a Markdown file.")
                 }
             }
             LabeledContent("Version") {
@@ -259,6 +265,85 @@ struct SettingsView: View {
         .formStyle(.grouped)
         .frame(width: 420)
         .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// Settings section for the replay report (Promostrat fork, Caleb 10 Dec 2026):
+/// how much dictation audio is collected, and the button that replays it.
+struct ReplayReportSection: View {
+    @EnvironmentObject var c: AppController
+
+    var body: some View {
+        Section("Replay report") {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Dictation audio collected: \(Self.minutesSeconds(c.replayCollectedSeconds)) of 2:00"
+                     + (c.replayMicName.isEmpty ? "" : " (\(c.replayMicName))"))
+                    .monospacedDigit()
+                ProgressView(value: Double(c.replayCollectedSeconds), total: Double(RawCaptureStore.seconds))
+                    .tint(c.replayCollectedSeconds >= RawCaptureStore.seconds ? .green : nil)
+            }
+            if c.replayRunning {
+                VStack(alignment: .leading, spacing: 4) {
+                    ProgressView(value: c.replayProgress)
+                    HStack {
+                        Text(c.replayLabel).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Cancel") { c.cancelReplayReport() }
+                    }
+                }
+            } else {
+                Button("Create replay report...") {
+                    if let folder = ReplayReportPanel.chooseFolder() {
+                        c.startReplayReport(folder: folder)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.green)
+                .disabled(!c.replayReady)
+            }
+            if let message = c.replayMessage {
+                Text(message).font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(caption)
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { c.refreshReplayModelStatus() }
+    }
+
+    private var caption: String {
+        var text = "Keeps the last 2 minutes of raw dictation audio on this Mac and replays it through "
+            + "the app's processing with a few settings, then saves a report, your diagnostics and the "
+            + "raw audio to a folder you choose. The audio includes colleagues' voices near you. "
+            + "Extra models are optional (get them with scripts/fetch-replay-models.sh)."
+        if c.replayMissingModels.isEmpty {
+            text += " All optional models are installed."
+        } else {
+            text += " Missing, so skipped in the report: " + c.replayMissingModels.joined(separator: ", ") + "."
+        }
+        return text
+    }
+
+    static func minutesSeconds(_ seconds: Int) -> String {
+        String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+}
+
+/// Asks where to save a replay report; the chosen name becomes a new folder.
+@MainActor
+enum ReplayReportPanel {
+    static func chooseFolder() -> URL? {
+        let panel = NSSavePanel()
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HHmm"
+        panel.title = "Save Replay Report"
+        panel.message = "A folder with this name will hold report.md and raw-audio.wav."
+        panel.nameFieldStringValue = "Mac Voice Isolator replay report \(df.string(from: Date()))"
+        panel.canCreateDirectories = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 }
 
@@ -340,9 +425,12 @@ struct EnrollmentView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("Recording from **\(c.activeInputName)**. Each microphone gets its own training, "
-                 + "because the same voice sounds different through each. Do this in a quiet moment, "
-                 + "with the mic where it normally sits and nobody else talking.")
+            // Text doesn't read a built-up String as Markdown (the asterisks showed),
+            // so the mic name is bolded directly; its own characters stay literal.
+            (Text("Recording from ") + Text(c.activeInputName).bold()
+                + Text(verbatim: ". Each microphone gets its own training, "
+                    + "because the same voice sounds different through each. Do this in a quiet moment, "
+                    + "with the mic where it normally sits and nobody else talking."))
                 .font(.caption).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if c.hasAnyVoiceSample {
