@@ -321,6 +321,77 @@ static OSStatus vi_output_render(void *inRefCon,
     return noErr;
 }
 
+#include <mach/mach.h>
+
+/// Calls fn for each thread of this task that GCD doesn't manage.
+static void for_each_plain_thread(void (*fn)(thread_act_t, uint64_t, void *), void *ctx)
+{
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t n = 0;
+    if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) {
+        return;
+    }
+    for (mach_msg_type_number_t i = 0; i < n; i++) {
+        thread_identifier_info_data_t info;
+        mach_msg_type_number_t count = THREAD_IDENTIFIER_INFO_COUNT;
+        if (thread_info(threads[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&info, &count) == KERN_SUCCESS
+            && info.dispatch_qaddr == 0) {
+            fn(threads[i], info.thread_id, ctx);
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof(thread_act_t));
+}
+
+struct snapshot_ctx { uint64_t *ids; size_t max, count; };
+
+static void snapshot_one(thread_act_t t, uint64_t id, void *p)
+{
+    (void)t;
+    struct snapshot_ctx *c = p;
+    if (c->count < c->max) {
+        c->ids[c->count++] = id;
+    }
+}
+
+size_t vi_threads_snapshot(uint64_t *ids, size_t max_ids)
+{
+    struct snapshot_ctx c = {ids, max_ids, 0};
+    for_each_plain_thread(snapshot_one, &c);
+    return c.count;
+}
+
+struct boost_ctx { const uint64_t *before; size_t count; int importance; int boosted; };
+
+static void boost_one(thread_act_t t, uint64_t id, void *p)
+{
+    struct boost_ctx *c = p;
+    for (size_t i = 0; i < c->count; i++) {
+        if (c->before[i] == id) {
+            return;
+        }
+    }
+    // Leave realtime and already-raised threads (audio I/O, UI) alone.
+    thread_extended_info_data_t ext;
+    mach_msg_type_number_t count = THREAD_EXTENDED_INFO_COUNT;
+    if (thread_info(t, THREAD_EXTENDED_INFO, (thread_info_t)&ext, &count) != KERN_SUCCESS
+        || ext.pth_priority > 37) {
+        return;
+    }
+    thread_precedence_policy_data_t policy = {.importance = c->importance};
+    if (thread_policy_set(t, THREAD_PRECEDENCE_POLICY, (thread_policy_t)&policy,
+                          THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS) {
+        c->boosted++;
+    }
+}
+
+int vi_threads_boost_new(const uint64_t *before, size_t count, int importance)
+{
+    struct boost_ctx c = {before, count, importance, 0};
+    for_each_plain_thread(boost_one, &c);
+    return c.boosted;
+}
+
 OSStatus vi_attach_input(vi_io *io, AudioUnit unit)
 {
     io->input_unit = (void *)unit;

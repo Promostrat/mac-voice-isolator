@@ -8,3 +8,4 @@ App/Vendor/
 App/.build/
 App/.swiftpm/
 /tmp/
+.signing-identity

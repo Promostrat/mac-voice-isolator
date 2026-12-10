@@ -3,16 +3,44 @@ import SwiftUI
 
 @main
 struct VoiceIsolatorApp: App {
-    @StateObject private var controller = AppController()
+    // The App doesn't observe the controller (that redrew the menu bar item on
+    // every change); the icon has its own model and the panel observes the rest.
+    private let controller: AppController
+    @StateObject private var menuBar: MenuBarIconModel
+
+    init() {
+        let controller = AppController()
+        self.controller = controller
+        _menuBar = StateObject(wrappedValue: controller.menuBar)
+    }
 
     var body: some Scene {
         MenuBarExtra {
             MenuView()
                 .environmentObject(controller)
         } label: {
-            Image(systemName: controller.menuBarIcon)
+            MenuBarIcon(name: menuBar.name)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// SwiftUI draws a plain SF Symbol in the menu bar noticeably smaller than other
+/// apps' icons, so render it at a fixed size like the system's own status icons.
+/// (Promostrat fork.)
+struct MenuBarIcon: View {
+    let name: String
+    static let pointSize: CGFloat = 16
+
+    var body: some View {
+        let config = NSImage.SymbolConfiguration(pointSize: Self.pointSize, weight: .medium)
+        if let image = NSImage(systemSymbolName: name, accessibilityDescription: "Mac Voice Isolator")?
+            .withSymbolConfiguration(config) {
+            let _ = (image.isTemplate = true)
+            Image(nsImage: image)
+        } else {
+            Image(systemName: name)
+        }
     }
 }
 

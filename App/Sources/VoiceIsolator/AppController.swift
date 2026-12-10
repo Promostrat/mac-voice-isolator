@@ -21,14 +21,20 @@ final class AppController: ObservableObject {
     // Live state.
     @Published private(set) var inputs: [AudioDevice] = []
     @Published private(set) var activeInputName = ""
-    @Published private(set) var driverInstalled = false
+    @Published private(set) var driverInstalled = false {
+        didSet { if driverInstalled != oldValue { diagnostics.notice("driver found: \(self.driverInstalled, privacy: .public)") } }
+    }
     @Published private(set) var micAllowed = true
     @Published private(set) var modelsFound = true
-    @Published private(set) var errorText: String?
+    @Published private(set) var errorText: String? {
+        didSet { if errorText != oldValue { diagnostics.notice("status error: \(self.errorText ?? "none", privacy: .public)") } }
+    }
     /// Problems while audio is flowing: the voice filter not filtering, processing
     /// falling behind, or the chosen mic missing. Recomputed live, so it clears
     /// itself once the problem goes away. (Promostrat fork.)
-    @Published private(set) var warningText: String?
+    @Published private(set) var warningText: String? {
+        didSet { if warningText != oldValue { diagnostics.notice("status warning: \(self.warningText ?? "none", privacy: .public)") } }
+    }
     private var micFallbackWarning: String?
     private var lastOverflows: UInt32 = 0
     private var behindTicks = 0
@@ -37,7 +43,10 @@ final class AppController: ObservableObject {
     private var lastLoggedOverflows: UInt32 = 0
     /// Local diagnostics only (macOS unified log). Read with:
     /// log show --last 10m --predicate 'subsystem == "agency.prompt-digital.VoiceIsolator"'
-    private let log = Logger(subsystem: "agency.prompt-digital.VoiceIsolator", category: "audio")
+    private let log = diagnostics
+    /// Loaded models are dropped after this long unused (Caleb, 10 Dec 2026).
+    static let modelIdleTimeout: TimeInterval = 60 * 60
+    private var modelIdleWork: DispatchWorkItem?
     @Published private(set) var inputLevel: Float = 0
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
@@ -66,6 +75,10 @@ final class AppController: ObservableObject {
     private var usageWatcherDevice: AudioDeviceID = 0
     private var enrollmentWindowOpen = false
     private let defaults = UserDefaults.standard
+
+    /// Separate tiny model for the menu bar icon, so the status item only
+    /// redraws when the icon itself changes (not on every meter tick).
+    let menuBar = MenuBarIconModel()
 
     var menuBarIcon: String {
         if !isEnabled { return "mic.slash" }
@@ -98,11 +111,26 @@ final class AppController: ObservableObject {
             Task { @MainActor in self?.tickMeters() }
         }
 
+        ModelCache.recordBaselineThreads()
         preloadModels()
+        scheduleModelIdleDrop()
         Task { await requestMicAccess() }
     }
 
     /// Loads the models now, so the first dictation doesn't wait ~1 s for them.
+    /// Restarts the one-hour countdown to unloading the models.
+    private func scheduleModelIdleDrop() {
+        modelIdleWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.pipeline.isRunning else { return }
+                self.pipeline.modelCache.purge()
+            }
+        }
+        modelIdleWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.modelIdleTimeout, execute: work)
+    }
+
     private func preloadModels() {
         pipeline.modelCache.preload(
             models: models,
@@ -172,6 +200,7 @@ final class AppController: ObservableObject {
             pipeline.stop()
             driverInstalled = false
             errorText = PipelineError.noVirtualMic.localizedDescription
+            log.error("not starting: virtual mic driver not found")
             return
         }
         driverInstalled = true
@@ -180,11 +209,13 @@ final class AppController: ObservableObject {
         guard micAllowed else {
             pipeline.stop()
             errorText = "Microphone access is off for Mac Voice Isolator."
+            log.error("not starting: microphone permission is off")
             return
         }
         guard let input = AudioDevices.resolveInput(uid: selectedInputUID) else {
             pipeline.stop()
             errorText = PipelineError.noMicrophone.localizedDescription
+            log.error("not starting: no microphone found")
             return
         }
 
@@ -199,6 +230,7 @@ final class AppController: ObservableObject {
         // Keep the real microphone closed until a call app listens to the
         // virtual mic (or the voice training window needs it).
         guard micNeeded(virtualMic: virtualMic.id) else {
+            if pipeline.isRunning { scheduleModelIdleDrop() }
             pipeline.stop()
             isIdle = true
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
@@ -207,12 +239,15 @@ final class AppController: ObservableObject {
         isIdle = false
 
         do {
+            modelIdleWork?.cancel()
             try pipeline.start(input: input, output: virtualMic, models: models,
                                options: currentOptions, voiceSample: voiceSample)
             activeInputName = input.name
             errorText = models == nil ? "AI models are missing from the app bundle." : nil
+            log.notice("audio started (mic in use by another app)")
         } catch {
             errorText = error.localizedDescription
+            log.error("audio failed to start: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -235,10 +270,14 @@ final class AppController: ObservableObject {
 
     private func usageChanged() {
         let needed = micNeeded()
+        let users = AudioDevices.virtualMic().flatMap { AudioDevices.virtualMicUsers($0.id) }
+        log.notice("virtual mic listeners: \(users.map(String.init) ?? "unknown", privacy: .public), running: \(self.pipeline.isRunning, privacy: .public)")
         if needed && !pipeline.isRunning {
             restart()
         } else if !needed && pipeline.isRunning && !isRecording {
             pipeline.stop()
+            log.notice("audio stopped (no app using the virtual mic)")
+            scheduleModelIdleDrop()
             isIdle = true
             inputLevel = 0
             outputLevel = 0
@@ -259,12 +298,15 @@ final class AppController: ObservableObject {
 
     private func tickMeters() {
         let levels = pipeline.takeLevels()
-        // Smooth falloff for the meters.
-        inputLevel = max(levels.input, inputLevel * 0.8)
-        outputLevel = max(levels.output, outputLevel * 0.8)
+        // Smooth falloff for the meters. Only publish real changes: every
+        // assignment to a @Published value redraws the UI, and upstream's
+        // unconditional writes kept the app at ~30% CPU while idle.
+        setIfChanged(\.inputLevel, Self.meterFalloff(levels.input, inputLevel))
+        setIfChanged(\.outputLevel, Self.meterFalloff(levels.output, outputLevel))
+        defer { menuBar.update(menuBarIcon) }
         var warning = micFallbackWarning
         if let stats = pipeline.processor?.currentStats() {
-            cpuLoad = stats.load
+            setIfChanged(\.cpuLoad, (stats.load * 100).rounded() / 100)
             // Input ring overflowing or load above real time means audio is being dropped.
             let overflows = pipeline.overflows
             let behind = stats.load > 1.0 || overflows != lastOverflows
@@ -283,8 +325,8 @@ final class AppController: ObservableObject {
             } else if stats.voiceFilterDown {
                 warning = "\"Only my voice\" is on but not filtering yet. Other voices are NOT being removed."
             } else if behindTicks >= 8 {
-                warning = String(format: "Processing can't keep up (%.0f%% of real time), so audio is dropping out. "
-                                 + "Try Latency: Lowest CPU in Settings, or close heavy apps.", stats.load * 100)
+                warning = "Processing can't keep up, so audio is dropping out. "
+                    + "Try Latency: Lowest CPU in Settings, or close heavy apps."
             }
         } else {
             behindTicks = 0
@@ -293,6 +335,15 @@ final class AppController: ObservableObject {
             lastLoggedOverflows = 0
         }
         if warning != warningText { warningText = warning }
+    }
+
+    private static func meterFalloff(_ peak: Float, _ current: Float) -> Float {
+        let v = max(peak, current * 0.8)
+        return v < 0.0005 ? 0 : v // below -66 dBFS the meter shows nothing anyway
+    }
+
+    private func setIfChanged<T: Equatable>(_ key: ReferenceWritableKeyPath<AppController, T>, _ value: T) {
+        if self[keyPath: key] != value { self[keyPath: key] = value }
     }
 
     // MARK: - Voice enrollment
@@ -366,6 +417,14 @@ final class AppController: ObservableObject {
         } catch {
             errorText = "Couldn't change Launch at Login: \(error.localizedDescription)"
         }
+    }
+}
+
+@MainActor
+final class MenuBarIconModel: ObservableObject {
+    @Published private(set) var name = "waveform.circle"
+    func update(_ newName: String) {
+        if newName != name { name = newName }
     }
 }
 

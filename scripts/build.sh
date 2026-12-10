@@ -26,7 +26,11 @@ cp App/Resources/Info.plist "$APP/Contents/Info.plist"
 cp -R App/Vendor/models/ "$APP/Contents/Resources/Models/"
 [[ -f App/Resources/AppIcon.icns ]] && cp App/Resources/AppIcon.icns "$APP/Contents/Resources/"
 
-codesign --force --sign - --timestamp=none "$APP"
+# Signing identity: ad-hoc by default (as upstream). Put a certificate's SHA-1
+# in the git-ignored file .signing-identity (or CODESIGN_IDENTITY) to sign with
+# it instead; macOS then keeps the microphone permission across rebuilds.
+IDENTITY="${CODESIGN_IDENTITY:-$( [[ -f .signing-identity ]] && tr -d '[:space:]' < .signing-identity || echo - )}"
+codesign --force --sign "$IDENTITY" --timestamp=none "$APP"
 
 echo
 echo "Built:"

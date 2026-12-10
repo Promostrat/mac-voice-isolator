@@ -1,5 +1,9 @@
 import CAudioIO
 import Foundation
+import OSLog
+
+/// Local diagnostics (macOS unified log only). See docs/fork/CHANGES.md.
+let diagnostics = Logger(subsystem: "agency.prompt-digital.VoiceIsolator", category: "audio")
 
 /// What the processing thread should do. Copied under a lock by the thread.
 struct ProcessingOptions: Equatable {
@@ -46,6 +50,46 @@ final class ModelCache {
     private var voice: StreamingDenoiser?
     private var preloading = false
 
+    /// The app's own plain threads, recorded at launch before any model loads.
+    /// Threads that appear later at normal priority are ONNX Runtime workers
+    /// (audio I/O threads are realtime and are skipped).
+    private static var baselineThreads: [UInt64] = {
+        var ids = [UInt64](repeating: 0, count: 512)
+        let n = vi_threads_snapshot(&ids, ids.count)
+        return Array(ids.prefix(n))
+    }()
+
+    /// Call once at launch, before any model loads.
+    static func recordBaselineThreads() { _ = baselineThreads }
+
+    /// Raises inference worker threads to the processing thread's priority band
+    /// (user-interactive, 46 instead of 31), so a busy Mac doesn't starve them.
+    /// ONNX Runtime starts some workers lazily, so this runs after loading and
+    /// again once audio is flowing. Returns how many threads were raised.
+    @discardableResult
+    static func raiseWorkerThreads() -> Int {
+        var ids = baselineThreads
+        return Int(vi_threads_boost_new(&ids, ids.count, 15))
+    }
+
+    static func makeBoosted(_ name: String, _ make: () -> StreamingDenoiser?) -> StreamingDenoiser? {
+        let started = Date()
+        let model = make()
+        let raised = raiseWorkerThreads()
+        diagnostics.notice("\(name, privacy: .public) model \(model == nil ? "FAILED" : "loaded", privacy: .public) in \(Int(Date().timeIntervalSince(started) * 1000), privacy: .public) ms, \(raised, privacy: .public) worker threads raised")
+        return model
+    }
+
+    /// Frees the loaded models (the app calls this after an hour unused).
+    func purge() {
+        lock.lock()
+        let had = noise != nil || voice != nil
+        noise = nil
+        voice = nil
+        lock.unlock()
+        if had { diagnostics.notice("models unloaded after idle timeout") }
+    }
+
     func checkout() -> (noise: StreamingDenoiser?, voice: StreamingDenoiser?) {
         lock.lock()
         defer { lock.unlock() }
@@ -75,9 +119,11 @@ final class ModelCache {
         lock.unlock()
         guard start else { return }
         DispatchQueue.global(qos: .userInteractive).async { [self] in
-            let n = needNoise ? StreamingDenoiser.noiseSuppressor(model: models.noise) : nil
-            let v = needVoice ? StreamingDenoiser.voiceIsolator(
-                enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: Self.voiceThreads) : nil
+            let n = needNoise ? Self.makeBoosted("noise") { StreamingDenoiser.noiseSuppressor(model: models.noise) } : nil
+            let v = needVoice ? Self.makeBoosted("voice") {
+                StreamingDenoiser.voiceIsolator(
+                    enrollModel: models.voxEnroll, chunkModel: models.voxChunk, threads: Self.voiceThreads)
+            } : nil
             checkin(noise: n, voice: v)
             lock.lock()
             preloading = false
@@ -220,6 +266,7 @@ final class Processor {
         var pending: [Float] = []
         pending.reserveCapacity(Self.rate)
         var loadEMA = 0.0
+        var chunksDone = 0
 
         while true {
             lock.lock()
@@ -238,7 +285,7 @@ final class Processor {
                 }
                 var error: String?
                 if o.enabled, o.removeNoise, noise == nil {
-                    if let m = models, let d = StreamingDenoiser.noiseSuppressor(model: m.noise) {
+                    if let m = models, let d = ModelCache.makeBoosted("noise", { StreamingDenoiser.noiseSuppressor(model: m.noise) }) {
                         noise = d
                     } else {
                         error = "Noise model could not be loaded."
@@ -246,8 +293,10 @@ final class Processor {
                 }
                 if o.enabled, o.onlyMyVoice, voice == nil {
                     if let m = models,
-                       let d = StreamingDenoiser.voiceIsolator(
-                           enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: ModelCache.voiceThreads) {
+                       let d = ModelCache.makeBoosted("voice", {
+                           StreamingDenoiser.voiceIsolator(
+                               enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: ModelCache.voiceThreads)
+                       }) {
                         voice = d
                         upsampler = StreamResampler(from: Double(d.modelSampleRate), to: Double(Self.rate))
                         seenVoice = -1 // force sample upload below
@@ -322,6 +371,12 @@ final class Processor {
                     _ = out.withUnsafeBufferPointer { vi_ring_write(io.pointee.out_ring, $0.baseAddress, $0.count) }
                 }
 
+                chunksDone += 1
+                if chunksDone == 10 || chunksDone == 100 {
+                    let raised = ModelCache.raiseWorkerThreads()
+                    if raised > 0 { diagnostics.notice("raised \(raised, privacy: .public) more worker threads") }
+                }
+
                 let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
                 let load = elapsed / (Double(chunk) / Double(Self.rate))
                 loadEMA = loadEMA * 0.9 + load * 0.1
@@ -336,9 +391,13 @@ final class Processor {
     private func applyPacing(chunkMs: Int) {
         let chunk = UInt32(chunkMs * Self.rate / 1000)
         let tenMs = UInt32(Self.rate / 100)
-        io.pointee.prime_samples = chunk + tenMs
-        io.pointee.target_samples = chunk * 2 + tenMs
-        io.pointee.max_samples = chunk * 2 + tenMs * 12
+        // Fork: 40 ms more cushion than upstream (prime and target), so a short
+        // CPU spike on a busy Mac doesn't empty the virtual mic. Dictation
+        // doesn't notice the extra delay.
+        let cushion = tenMs * 5
+        io.pointee.prime_samples = chunk + cushion
+        io.pointee.target_samples = chunk * 2 + cushion
+        io.pointee.max_samples = chunk * 2 + cushion + tenMs * 11
     }
 
     private func feedCapture(_ samples: [Float]) {

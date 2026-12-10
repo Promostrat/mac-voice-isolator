@@ -89,6 +89,21 @@ float vi_io_take_output_peak(vi_io *io);
 #ifdef __APPLE__
 #include <AudioToolbox/AudioToolbox.h>
 
+// ---------------------------------------------------------------------------
+// Inference thread priority (Promostrat fork).
+//
+// ONNX Runtime starts its own worker threads at normal priority, so on a busy
+// Mac they queue behind other apps and the voice filter drops audio. Snapshot
+// the app's plain (non-GCD) threads before a model loads, then raise the
+// threads that appeared to the processing thread's priority band.
+
+/// Writes the ids of the task's non-GCD threads into `ids`; returns the count.
+size_t vi_threads_snapshot(uint64_t *ids, size_t max_ids);
+
+/// Raises every non-GCD, normal-priority thread not in `before` by `importance`
+/// priority levels. Returns how many threads were raised.
+int vi_threads_boost_new(const uint64_t *before, size_t count, int importance);
+
 /// Installs vi_input_render as the input callback of a mic AUHAL and remembers
 /// the unit so the callback can pull samples from it.
 OSStatus vi_attach_input(vi_io *io, AudioUnit unit);

@@ -24,8 +24,18 @@ The driver is unchanged from upstream; every change below is in the app or the s
 - `fetch-deps.sh` refuses a libASPL checkout that isn't the pinned commit.
 - `uninstall.sh` also resets the microphone permission and reminds you about Launch at login.
 - Version shown in Settings; `build.sh` stamps it from `VERSION`.
+- **Idle CPU 31% to 0.1%.** Upstream re-published meter values 15 times a second even when unchanged,
+  and the menu bar item redrew each time. Values are now published only when they change, and the
+  menu bar icon has its own small model.
+- **Menu bar icon at the same size as other apps' icons** (16 pt, medium weight).
+- **Models unload after 1 hour unused** and reload on next use (Caleb's choice).
+- **40 ms more output cushion**, so short CPU spikes don't empty the virtual mic.
+- **Worker-thread priority raise** (`vi_threads_boost_new`): raises ONNX Runtime's threads to the
+  audio thread's priority band. Unverified: it found 0 threads in the latest runs.
+- **Developer ID signing option:** `build.sh` signs with the certificate in `CODESIGN_IDENTITY` or a
+  git-ignored `.signing-identity` file (ad-hoc otherwise), so macOS stops re-asking for the mic.
+- More diagnostics: start, stop, listener count, model load time, status changes.
 
-## Known issue (open)
-
-Under heavy load from other apps, VoxLock still drops audio: ONNX Runtime's worker threads run at
-normal priority and busy-wait, so they queue behind other busy processes. See HANDOVER.md.
+Measured end to end (recorder on the virtual mic, M1 Pro at load average 15 to 25): VoxLock at
+62 to 67% of real time, 0 dropouts counted by the app over 3 × 18 s; first audio about 0.28 s after
+the recording app opens the mic (0.075 s with VoxLock off).
